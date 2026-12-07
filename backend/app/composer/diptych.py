@@ -52,7 +52,9 @@ def draw_gallery_bevel(
     cw, ch = canvas.size
     bw = max(5, int(round(min(cw, ch) * 0.0048)))  # bevel width (~10 px at 4K)
     # Bevel core takes the mat colour (slightly lightened) so a cream mat stays cream
-    core = tuple(min(255, int(round(c + (255 - c) * 0.35))) for c in matte_rgb)
+    mat_lum = 0.299 * matte_rgb[0] + 0.587 * matte_rgb[1] + 0.114 * matte_rgb[2]
+    lighten = 0.12 + 0.23 * min(1.0, mat_lum / 200.0)  # dark mats: subtle, light mats: cream-white
+    core = tuple(min(255, int(round(c + (255 - c) * lighten))) for c in matte_rgb)
     lit = core
     shade = tuple(int(c * 0.94) for c in core)
 
