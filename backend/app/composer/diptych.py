@@ -51,9 +51,10 @@ def draw_gallery_bevel(
     """
     cw, ch = canvas.size
     bw = max(5, int(round(min(cw, ch) * 0.0048)))  # bevel width (~10 px at 4K)
-    core = (252, 250, 245)
+    # Bevel core takes the mat colour (slightly lightened) so a cream mat stays cream
+    core = tuple(min(255, int(round(c + (255 - c) * 0.35))) for c in matte_rgb)
     lit = core
-    shade = tuple(int(c * 0.93) for c in core)
+    shade = tuple(int(c * 0.94) for c in core)
 
     draw = ImageDraw.Draw(canvas)
     x0, y0, x1, y1 = x, y, x + w, y + h  # photo rectangle [x0,x1) x [y0,y1)
