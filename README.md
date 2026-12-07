@@ -6,6 +6,18 @@
 
 ---
 
+## Screenshots
+
+| Gallery Dashboard | Curation Studio |
+| :---: | :---: |
+| ![Gallery Dashboard](docs/screenshots/dashboard.png) | ![Curation Studio](docs/screenshots/curation-studio.png) |
+
+| 4K Composition Preview | Home Assistant Integration |
+| :---: | :---: |
+| ![4K Composition Preview](docs/screenshots/curation-preview.png) | ![Home Assistant Integration](docs/screenshots/home-assistant.png) |
+
+---
+
 ## Why Frame the Immich?
 
 - **100% Local Samsung Art Mode Control** — Direct local WebSocket + D2D image upload for 2020–2026 Samsung The Frame TVs (including encrypted token pairing for 2024+ firmwares) with zero SmartThings cloud latency.
@@ -22,17 +34,6 @@
 
 ---
 
-## Screenshots
-
-| Gallery Dashboard | Curation Studio |
-| :---: | :---: |
-| ![Gallery Dashboard](docs/screenshots/dashboard.png) | ![Curation Studio](docs/screenshots/curation-studio.png) |
-
-| 4K Composition Preview | Home Assistant Integration |
-| :---: | :---: |
-| ![4K Composition Preview](docs/screenshots/curation-preview.png) | ![Home Assistant Integration](docs/screenshots/home-assistant.png) |
-
----
 
 ## Architecture
 
