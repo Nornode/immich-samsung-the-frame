@@ -34,43 +34,6 @@
 
 ---
 
-
-## Architecture
-
-```mermaid
-flowchart LR
-    subgraph Immich["Immich Server"]
-        IAPI["REST API (/albums, /search/*, /memories, /faces, /assets)"]
-    end
-
-    subgraph FTI["Frame the Immich Container (:8080 / host :8095)"]
-        UI["React + Tailwind Web UI"]
-        API["FastAPI Backend & Webhooks"]
-        CUR["Runtime Curation Engine"]
-        COMP["4K Composer (Face Crop, Portrait Diptychs & Edits)"]
-        SCHED["Per-TV Scheduler & Watch Guard"]
-        HA["Home Assistant Core (MQTT Discovery & REST)"]
-        DB[("SQLite Ledger, Snapshots & Tokens (/data)")]
-    end
-
-    subgraph LAN["Local Network"]
-        TV1["Living Room Frame (wss:8002 + D2D)"]
-        TV2["Bedroom Frame (wss:8002 + D2D)"]
-        HASS["Home Assistant / MQTT Broker"]
-    end
-
-    UI <--> API
-    API <--> DB
-    SCHED --> CUR
-    CUR --> IAPI
-    CUR --> COMP
-    SCHED --> TV1
-    SCHED --> TV2
-    HA <--> HASS
-```
-
----
-
 ## Quick Start (Docker Compose)
 
 1. **Create a read-only Immich API key** in Immich under **Account Settings → API Keys** with these recommended scopes:
@@ -93,7 +56,7 @@ flowchart LR
    - **Curation:** Add one or more Albums, CLIP Smart Searches, Memories, or Random Filters, tune mattes and photo edits, and click **Test & Preview 4K** to inspect your exact `3840×2160` render before pushing to the TV.
    - **Snapshots & Home Assistant:** Open **Snapshots** on any TV card to pull existing TV photos and Art Mode settings, or configure **Home Assistant** for MQTT Auto-Discovery.
 
-For detailed pairing steps by TV model year, snapshot/restore behavior, Home Assistant setup, and troubleshooting, read the full **[Setup & Operations Guide](docs/SETUP.md)**.
+For detailed pairing steps by TV model year, snapshot/restore behavior, Home Assistant setup, and troubleshooting, read the **[Setup & Operations Guide](docs/SETUP.md)** and **[Architecture Overview](docs/ARCHITECTURE.md)**.
 
 ---
 
