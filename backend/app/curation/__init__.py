@@ -1,0 +1,1 @@
+"""Immich asset curation package."""

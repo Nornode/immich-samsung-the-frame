@@ -1,0 +1,245 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --target-size: 24px;
+
+    /* Material Design 3 — Warm Gallery Tonal Palette (Light) */
+    --md-sys-color-background: #faf8f5;
+    --md-sys-color-surface: #faf8f5;
+    --md-sys-color-surface-container-lowest: #ffffff;
+    --md-sys-color-surface-container-low: #f4f1ec;
+    --md-sys-color-surface-container: #eeeae3;
+    --md-sys-color-surface-container-high: #e8e3da;
+    --md-sys-color-surface-container-highest: #e2ddd3;
+    --md-sys-color-on-surface: #1d1b18;
+    --md-sys-color-on-surface-variant: #4c463e;
+    --md-sys-color-outline: #7e766b;
+    --md-sys-color-outline-variant: #cfc6b9;
+
+    --md-sys-color-primary: #7a5527;
+    --md-sys-color-on-primary: #ffffff;
+    --md-sys-color-primary-container: #ffdead;
+    --md-sys-color-on-primary-container: #291800;
+
+    --md-sys-color-secondary: #685c4e;
+    --md-sys-color-on-secondary: #ffffff;
+    --md-sys-color-secondary-container: #efe0ce;
+    --md-sys-color-on-secondary-container: #271c0f;
+
+    --md-sys-color-tertiary: #426641;
+    --md-sys-color-on-tertiary: #ffffff;
+    --md-sys-color-tertiary-container: #d4e8d1;
+    --md-sys-color-on-tertiary-container: #102010;
+
+    --md-sys-color-error: #ba1a1a;
+    --md-sys-color-on-error: #ffffff;
+    --md-sys-color-error-container: #ffdad6;
+    --md-sys-color-on-error-container: #410002;
+  }
+
+  html.dark {
+    color-scheme: dark;
+
+    /* Material Design 3 — Warm Gallery Tonal Palette (Dark) */
+    --md-sys-color-background: #151310;
+    --md-sys-color-surface: #151310;
+    --md-sys-color-surface-container-lowest: #100e0b;
+    --md-sys-color-surface-container-low: #1d1b17;
+    --md-sys-color-surface-container: #221f1b;
+    --md-sys-color-surface-container-high: #2c2924;
+    --md-sys-color-surface-container-highest: #37332e;
+    --md-sys-color-on-surface: #eae1d9;
+    --md-sys-color-on-surface-variant: #cfc5b8;
+    --md-sys-color-outline: #988f83;
+    --md-sys-color-outline-variant: #4c463e;
+
+    --md-sys-color-primary: #ecc088;
+    --md-sys-color-on-primary: #452b00;
+    --md-sys-color-primary-container: #603f12;
+    --md-sys-color-on-primary-container: #ffdead;
+
+    --md-sys-color-secondary: #d2c4b3;
+    --md-sys-color-on-secondary: #372d21;
+    --md-sys-color-secondary-container: #4f4436;
+    --md-sys-color-on-secondary-container: #efe0ce;
+
+    --md-sys-color-tertiary: #a7d1a4;
+    --md-sys-color-on-tertiary: #143817;
+    --md-sys-color-tertiary-container: #364b35;
+    --md-sys-color-on-tertiary-container: #d4e8d1;
+
+    --md-sys-color-error: #ffb4ab;
+    --md-sys-color-on-error: #690005;
+    --md-sys-color-error-container: #93000a;
+    --md-sys-color-on-error-container: #ffdad6;
+  }
+
+  @media (pointer: coarse) {
+    :root {
+      --target-size: 44px;
+    }
+  }
+
+  html {
+    font-family: "Roboto", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  @media (min-width: 768px) {
+    html {
+      scroll-padding-bottom: 1.5rem;
+    }
+  }
+
+  body {
+    overflow-wrap: break-word;
+    margin: 0;
+  }
+
+  :where(a, code) {
+    overflow-wrap: anywhere;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p,
+  li {
+    text-wrap: pretty;
+  }
+
+  @media (pointer: coarse) {
+    :where(
+        button,
+        select,
+        textarea,
+        input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]),
+        [role="button"],
+        nav a,
+        label:has(input[type="checkbox"], input[type="radio"])
+      ) {
+      min-block-size: var(--target-size);
+    }
+  }
+
+  /* Native modal dialog top-layer & Material 3 sheet/dialog sizing */
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+    max-height: calc(100dvh - 1.5rem);
+    max-width: calc(100dvw - 1.5rem);
+  }
+
+  @media (max-width: 639px) {
+    dialog:modal {
+      margin-bottom: 0;
+      margin-top: auto;
+      max-height: calc(100dvh - 1rem);
+      max-width: 100dvw;
+      width: 100dvw;
+    }
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: rgba(21, 19, 16, 0.52);
+    backdrop-filter: blur(4px);
+  }
+
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+}
+
+.frame-bezel {
+  box-shadow:
+    0 18px 36px -14px rgba(24, 24, 27, 0.28),
+    0 4px 12px -4px rgba(24, 24, 27, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* Material Design 3 Elevation & Component Helpers */
+.md-card-elevated {
+  background-color: var(--md-sys-color-surface-container-low);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.08),
+    0 1px 3px 1px rgba(0, 0, 0, 0.05);
+}
+
+.md-card-outlined {
+  background-color: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.md-card-filled {
+  background-color: var(--md-sys-color-surface-container);
+}
+
+.md-field {
+  background-color: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-surface);
+  border-radius: 0.75rem;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.md-field:focus {
+  outline: none;
+  border-color: var(--md-sys-color-primary);
+  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
+}
+
+.md-btn-filled {
+  background-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  border-radius: 9999px;
+  font-weight: 500;
+  transition: filter 150ms ease, box-shadow 150ms ease, transform 100ms ease;
+}
+
+.md-btn-filled:hover:not(:disabled) {
+  filter: brightness(1.06);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+.md-btn-filled:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.md-btn-tonal {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  border-radius: 9999px;
+  font-weight: 500;
+  transition: filter 150ms ease, transform 100ms ease;
+}
+
+.md-btn-tonal:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.md-btn-outlined {
+  background-color: transparent;
+  color: var(--md-sys-color-primary);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 9999px;
+  font-weight: 500;
+  transition: background-color 150ms ease, transform 100ms ease;
+}
+
+.md-btn-outlined:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+}

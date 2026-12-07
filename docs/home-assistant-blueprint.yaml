@@ -1,0 +1,56 @@
+blueprint:
+  name: Frame the Immich — Smart Art Mode Automation
+  description: >
+    Automatically advance Frame the Immich artwork when arriving home or on a custom schedule,
+    and optionally push back your original TV snapshot settings on demand.
+  domain: automation
+  input:
+    trigger_entity:
+      name: Presence / Motion / Input Button Trigger
+      description: Entity whose state change triggers a fresh artwork rotation (e.g. person.home)
+      selector:
+        entity: {}
+    target_state:
+      name: Trigger State
+      default: "home"
+      selector:
+        text: {}
+    next_artwork_button:
+      name: Frame the Immich "Next Artwork" Button Entity
+      description: Auto-discovered MQTT button entity (e.g. button.frame_the_immich_living_room_next_artwork)
+      selector:
+        entity:
+          domain: button
+    art_mode_switch:
+      name: Frame the Immich "Art Mode" Switch (Optional)
+      default: ""
+      selector:
+        entity:
+          domain: switch
+    wake_tv_if_standby:
+      name: Wake TV into Art Mode
+      description: Turn Art Mode on before pushing the new artwork if TV is in standby.
+      default: false
+      selector:
+        boolean: {}
+
+mode: single
+
+trigger:
+  - platform: state
+    entity_id: !input trigger_entity
+    to: !input target_state
+
+action:
+  - if:
+      - condition: template
+        value_template: "{{ wake_tv_if_standby and art_mode_switch != '' }}"
+    then:
+      - service: switch.turn_on
+        target:
+          entity_id: !input art_mode_switch
+      - delay:
+          seconds: 2
+  - service: button.press
+    target:
+      entity_id: !input next_artwork_button

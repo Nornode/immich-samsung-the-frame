@@ -1,0 +1,297 @@
+"""Runtime curation selector for choosing next artwork(s) from Immich."""
+
+from __future__ import annotations
+
+import logging
+import random
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..immich.client import ImmichClient
+from ..models import AssetHistory, CurationSource
+
+logger = logging.getLogger(__name__)
+
+# EXIF orientation codes 5-8 represent 90/270 degree rotations that swap width and height
+_EXIF_SWAP_ORIENTATIONS = {"5", "6", "7", "8"}
+
+
+class NoEligibleAssetsError(RuntimeError):
+    """Raised when none of the configured sources yield any eligible image assets."""
+
+
+@dataclass(slots=True)
+class SelectionBatch:
+    """Selected asset(s) and their detected faces ready for 4K composition."""
+
+    mode: str  # "landscape" | "diptych" | "matted_fit"
+    source_id: str | None
+    source_name: str
+    assets: list[dict[str, Any]]
+    faces_per_asset: list[list[dict[str, Any]]]
+    source_config: dict[str, Any] = field(default_factory=dict)
+
+
+def is_screenshot_asset(asset: dict[str, Any]) -> bool:
+    """Detect probable screenshots from filename/path hints."""
+    name = str(asset.get("originalFileName") or "").lower()
+    path = str(asset.get("originalPath") or "").lower()
+    return "screenshot" in name or "screen shot" in name or "/screenshots/" in path
+
+
+def get_asset_orientation(asset: dict[str, Any]) -> str | None:
+    """Return 'landscape', 'portrait', or None when dimensions are unavailable."""
+    exif = asset.get("exifInfo") or {}
+    width = exif.get("exifImageWidth") or asset.get("width")
+    height = exif.get("exifImageHeight") or asset.get("height")
+    if not width or not height:
+        return None
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0:
+        return None
+    orientation = str(exif.get("orientation") or "").strip()
+    if orientation in _EXIF_SWAP_ORIENTATIONS:
+        w, h = h, w
+    return "landscape" if w >= h else "portrait"
+
+
+def format_asset_summary(assets: list[dict[str, Any]]) -> str:
+    """Create a concise human-readable caption summarizing selected assets."""
+    parts: list[str] = []
+    for asset in assets:
+        exif = asset.get("exifInfo") or {}
+        dt_raw = exif.get("dateTimeOriginal") or asset.get("fileCreatedAt") or ""
+        date_str = str(dt_raw)[:10] if dt_raw else ""
+        city = exif.get("city") or ""
+        country = exif.get("country") or ""
+        loc = ", ".join(x for x in (city, country) if x)
+        filename = asset.get("originalFileName") or asset.get("id", "")[:8]
+        details = " · ".join(x for x in (date_str, loc) if x)
+        parts.append(f"{filename} ({details})" if details else str(filename))
+    return " + ".join(parts)
+
+
+def _weighted_source_order(
+    sources: list[CurationSource], rng: random.Random
+) -> list[CurationSource]:
+    """Order sources via weighted sampling without replacement."""
+    pool = list(sources)
+    ordered: list[CurationSource] = []
+    while pool:
+        weights = [max(1, int(src.weight or 1)) for src in pool]
+        chosen = rng.choices(pool, weights=weights, k=1)[0]
+        ordered.append(chosen)
+        pool.remove(chosen)
+    return ordered
+
+
+def _parse_asset_timestamp(asset: dict[str, Any]) -> float:
+    exif = asset.get("exifInfo") or {}
+    raw = exif.get("dateTimeOriginal") or asset.get("fileCreatedAt") or ""
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+class CurationSelector:
+    """Selects eligible single landscape or paired portrait assets for a Frame TV."""
+
+    def __init__(self, immich: ImmichClient, rng: random.Random | None = None) -> None:
+        self.immich = immich
+        self.rng = rng or random.Random()
+
+    async def fetch_candidates_for_source(
+        self, source_type: str, config: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Query Immich for candidate image assets matching a curation source definition."""
+        raw_assets: list[dict[str, Any]] = []
+        if source_type == "album":
+            album_ids = [str(a) for a in config.get("album_ids", []) if a]
+            if not album_ids:
+                return []
+            # Pick across all configured albums in this source
+            for album_id in album_ids:
+                raw_assets.extend(await self.immich.get_album_assets(album_id))
+        elif source_type == "favorites":
+            fav_filters = {**config, "is_favorite": True}
+            raw_assets = await self.immich.search_random(filters=fav_filters, size=50)
+        elif source_type == "smart_search":
+            query = str(config.get("query") or "").strip()
+            if not query:
+                return []
+            raw_assets = await self.immich.search_smart(query, filters=config, size=50)
+        elif source_type == "memories":
+            raw_assets = await self.immich.get_memories_for_today()
+        elif source_type == "random_filter":
+            raw_assets = await self.immich.search_random(filters=config, size=50)
+        elif source_type == "recent":
+            days = max(1, min(3650, int(config.get("recent_days") or 30)))
+            cutoff = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            recent_filters = {**config, "taken_after": cutoff}
+            raw_assets = await self.immich.search_random(filters=recent_filters, size=50)
+        else:
+            logger.warning("Unknown curation source_type: %s", source_type)
+            return []
+
+        exclude_screenshots = config.get("exclude_screenshots", True)
+        deduped: dict[str, dict[str, Any]] = {}
+        for asset in raw_assets:
+            asset_id = asset.get("id")
+            if not asset_id:
+                continue
+            if asset.get("type") and asset.get("type") != "IMAGE":
+                continue
+            if asset.get("isTrashed") or asset.get("isArchived"):
+                continue
+            if exclude_screenshots and is_screenshot_asset(asset):
+                continue
+            deduped[str(asset_id)] = asset
+        return list(deduped.values())
+
+    async def _prioritize_unseen(
+        self,
+        session: AsyncSession,
+        tv_id: str | None,
+        candidates: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Return unseen candidates shuffled first; reset pool history if all were shown."""
+        if not tv_id:
+            shuffled = list(candidates)
+            self.rng.shuffle(shuffled)
+            return shuffled
+
+        res = await session.execute(
+            select(AssetHistory.asset_id).where(AssetHistory.tv_id == tv_id)
+        )
+        seen_ids = {row[0] for row in res.all()}
+        unseen = [c for c in candidates if str(c["id"]) not in seen_ids]
+        if unseen:
+            self.rng.shuffle(unseen)
+            return unseen
+
+        # All candidates in this pool were already shown: clear history for these IDs and reshuffle
+        candidate_ids = [str(c["id"]) for c in candidates]
+        if candidate_ids:
+            await session.execute(
+                delete(AssetHistory).where(
+                    AssetHistory.tv_id == tv_id,
+                    AssetHistory.asset_id.in_(candidate_ids),
+                )
+            )
+            await session.flush()
+        shuffled = list(candidates)
+        self.rng.shuffle(shuffled)
+        return shuffled
+
+    async def _ensure_details(self, asset: dict[str, Any]) -> dict[str, Any]:
+        """Fetch full asset metadata if EXIF dimensions are missing (common in smart search)."""
+        if get_asset_orientation(asset) is not None and asset.get("exifInfo"):
+            return asset
+        try:
+            details = await self.immich.get_asset_details(str(asset["id"]))
+            if details:
+                return details
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not enrich asset details for %s: %s", asset.get("id"), exc)
+        return asset
+
+    def _pick_companion_portrait(
+        self, primary: dict[str, Any], pool: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        primary_id = str(primary["id"])
+        primary_ts = _parse_asset_timestamp(primary)
+        portraits = [
+            cand
+            for cand in pool
+            if str(cand["id"]) != primary_id and get_asset_orientation(cand) == "portrait"
+        ]
+        if not portraits:
+            return None
+        if primary_ts > 0:
+            # Prefer a companion photo taken close in time (e.g. same outing/event),
+            # sampling randomly among top 5 closest matches for pleasant variety.
+            portraits.sort(key=lambda c: abs(_parse_asset_timestamp(c) - primary_ts))
+            top = portraits[: min(5, len(portraits))]
+            return self.rng.choice(top)
+        return self.rng.choice(portraits)
+
+    async def select_for_tv(
+        self,
+        session: AsyncSession,
+        tv_id: str | None,
+        sources: list[CurationSource],
+        portrait_pairing_enabled: bool = True,
+        ad_hoc_source: tuple[str, str, dict[str, Any]] | None = None,
+    ) -> SelectionBatch:
+        """Select next landscape or portrait-pair artwork from configured sources."""
+        if ad_hoc_source is not None:
+            src_type, src_name, src_cfg = ad_hoc_source
+            source_attempts: list[tuple[str | None, str, str, dict[str, Any]]] = [
+                (None, src_name, src_type, src_cfg)
+            ]
+        else:
+            enabled_sources = [s for s in sources if s.enabled]
+            if not enabled_sources:
+                raise NoEligibleAssetsError("No enabled curation sources configured for this TV")
+            ordered = _weighted_source_order(enabled_sources, self.rng)
+            source_attempts = [(s.id, s.name, s.source_type, s.config) for s in ordered]
+
+        for source_id, source_name, src_type, src_cfg in source_attempts:
+            candidates = await self.fetch_candidates_for_source(src_type, src_cfg)
+            if not candidates:
+                logger.info("Source '%s' (%s) returned 0 image candidates", source_name, src_type)
+                continue
+
+            prioritized = await self._prioritize_unseen(session, tv_id, candidates)
+            primary = await self._ensure_details(prioritized[0])
+            orientation = get_asset_orientation(primary)
+
+            if orientation == "portrait":
+                if portrait_pairing_enabled:
+                    # Enrich up to 12 remaining candidates if orientation isn't already known
+                    enriched_pool: list[dict[str, Any]] = []
+                    for cand in prioritized[1:13]:
+                        enriched_pool.append(await self._ensure_details(cand))
+                    companion = self._pick_companion_portrait(primary, enriched_pool)
+                    if companion is not None:
+                        faces_left = await self.immich.get_asset_faces(str(primary["id"]))
+                        faces_right = await self.immich.get_asset_faces(str(companion["id"]))
+                        return SelectionBatch(
+                            mode="diptych",
+                            source_id=source_id,
+                            source_name=source_name,
+                            assets=[primary, companion],
+                            faces_per_asset=[faces_left, faces_right],
+                            source_config=src_cfg,
+                        )
+
+                faces = await self.immich.get_asset_faces(str(primary["id"]))
+                return SelectionBatch(
+                    mode="matted_fit",
+                    source_id=source_id,
+                    source_name=source_name,
+                    assets=[primary],
+                    faces_per_asset=[faces],
+                    source_config=src_cfg,
+                )
+
+            # Landscape or unknown orientation -> compose as landscape
+            faces = await self.immich.get_asset_faces(str(primary["id"]))
+            return SelectionBatch(
+                mode="landscape",
+                source_id=source_id,
+                source_name=source_name,
+                assets=[primary],
+                faces_per_asset=[faces],
+                source_config=src_cfg,
+            )
+
+        raise NoEligibleAssetsError("All enabled curation sources returned zero eligible photos")

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#FAF8F5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#151310" media="(prefers-color-scheme: dark)" />
+    <title>Frame the Immich — Samsung The Frame Art Mode &amp; Immich Gallery</title>
+    <meta
+      name="description"
+      content="Self-hosted companion that curates photos from Immich, composes 4K artwork and portrait diptychs, and automates Samsung The Frame Art Mode with Home Assistant integration."
+    />
+    <meta
+      name="keywords"
+      content="Samsung The Frame, Immich, Art Mode, 4K photo frame, portrait diptych, Home Assistant, MQTT, self-hosted, digital art gallery"
+    />
+    <meta property="og:title" content="Frame the Immich — Samsung The Frame Art Mode &amp; Immich Gallery" />
+    <meta
+      property="og:description"
+      content="Curate Immich albums, CLIP smart searches, and memories into 4K Art Mode artwork and portrait diptychs on Samsung The Frame TVs."
+    />
+    <meta property="og:type" content="website" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='5' width='28' height='22' rx='2' fill='%2318181b' stroke='%239a6b38' stroke-width='2.5'/%3E%3Crect x='6' y='9' width='20' height='14' fill='%23f4f1ea'/%3E%3Ccircle cx='12.5' cy='14' r='2' fill='%239a6b38'/%3E%3Cpath d='M8 21l5-5 4 4 3-3 4 4H8z' fill='%233f3f46'/%3E%3C/svg%3E" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("frame-theme");
+          var isDark =
+            saved === "dark" ||
+            (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          if (isDark) document.documentElement.classList.add("dark");
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[var(--md-sys-color-background)] text-[var(--md-sys-color-on-surface)] antialiased selection:bg-[var(--md-sys-color-primary-container)] selection:text-[var(--md-sys-color-on-primary-container)]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

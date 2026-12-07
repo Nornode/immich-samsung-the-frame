@@ -1,0 +1,1 @@
+"""Immich API client package."""
