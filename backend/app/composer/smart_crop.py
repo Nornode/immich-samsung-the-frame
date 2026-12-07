@@ -49,6 +49,10 @@ class CropResult:
     faces: list[FaceBox]
 
 
+# Explicit cap (Pillow errors out at 2x this) so crafted images cannot exhaust memory.
+Image.MAX_IMAGE_PIXELS = 100_000_000
+
+
 def normalize_image(
     raw_bytes: bytes, bg_rgb: tuple[int, int, int] = (244, 241, 234)
 ) -> Image.Image:

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, PlainSerializer, field_validator
 
@@ -45,6 +47,44 @@ def _validate_hex_color(value: str) -> str:
     return value.upper()
 
 
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+_URL_UNSAFE_RE = re.compile(r"[\s\"'\\<>`]")
+
+
+def _validate_tv_host(value: str) -> str:
+    """Accept a bare LAN IP or hostname; reject URLs, loopback and link-local/metadata targets."""
+    host = value.strip()
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        if not _HOSTNAME_RE.match(host) or host.lower().rstrip(".").split(".")[-1] == "localhost":
+            raise ValueError("TV address must be a plain IP address or hostname") from None
+        return host
+    if (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        raise ValueError("TV address must be a routable LAN address")
+    return host
+
+
+def _validate_http_url(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return value
+    cleaned = value.strip()
+    parts = urlsplit(cleaned)
+    bad_scheme = parts.scheme not in {"http", "https"} or not parts.hostname
+    if bad_scheme or _URL_UNSAFE_RE.search(cleaned):
+        raise ValueError("Must be a valid http:// or https:// URL")
+    return cleaned
+
+
 class SettingsRead(BaseModel):
     immich_url: str = ""
     has_api_key: bool = False
@@ -57,6 +97,11 @@ class SettingsUpdate(BaseModel):
     immich_url: str | None = None
     immich_api_key: str | None = None
     jpeg_quality: int | None = Field(default=None, ge=70, le=100)
+
+    @field_validator("immich_url")
+    @classmethod
+    def check_url(cls, v: str | None) -> str | None:
+        return _validate_http_url(v)
 
 
 class ImmichTestRequest(BaseModel):
@@ -163,6 +208,11 @@ class FrameTVCreate(BaseModel):
     matte_size_pct: float = Field(default=6.0, ge=0.0, le=18.0)
     portrait_pairing_enabled: bool = True
 
+    @field_validator("ip_address")
+    @classmethod
+    def check_host(cls, v: str) -> str:
+        return _validate_tv_host(v)
+
     @field_validator("active_hours_start", "active_hours_end")
     @classmethod
     def check_hhmm(cls, v: str | None) -> str | None:
@@ -192,6 +242,11 @@ class FrameTVUpdate(BaseModel):
     matte_color: str | None = None
     matte_size_pct: float | None = Field(default=None, ge=0.0, le=18.0)
     portrait_pairing_enabled: bool | None = None
+
+    @field_validator("ip_address")
+    @classmethod
+    def check_host(cls, v: str | None) -> str | None:
+        return _validate_tv_host(v) if v is not None else None
 
     @field_validator("active_hours_start", "active_hours_end")
     @classmethod
@@ -231,7 +286,9 @@ class QueuedArtworkRead(BaseModel):
 
 
 class QueueNextRequest(BaseModel):
-    asset_ids: list[str] | None = None
+    asset_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]] | None = Field(
+        default=None, max_length=4
+    )
     layout_mode: str | None = None
     source_id: str | None = None
     source_name: str | None = None
@@ -436,6 +493,11 @@ class HomeAssistantConfigUpdate(BaseModel):
     ha_url: str | None = None
     ha_token: str | None = None
     public_base_url: str | None = None
+
+    @field_validator("ha_url", "public_base_url")
+    @classmethod
+    def check_url(cls, v: str | None) -> str | None:
+        return _validate_http_url(v)
 
 
 class HomeAssistantStatusRead(BaseModel):

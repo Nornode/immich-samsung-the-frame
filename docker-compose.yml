@@ -6,6 +6,19 @@ services:
     image: frame-the-immich:latest
     container_name: frame-the-immich
     restart: unless-stopped
+    # Hardening: unprivileged user, no capabilities, immutable root filesystem, resource limits.
+    # ./data must be writable by this UID/GID:  chown -R 1000:1000 ./data
+    user: "${PUID:-1000}:${PGID:-1000}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
     ports:
       - "${HOST_PORT:-8095}:8080"
     # Note: If you run Frame TVs on the same L2 subnet and want SSDP auto-discovery

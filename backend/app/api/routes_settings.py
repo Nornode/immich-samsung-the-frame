@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,15 +18,13 @@ from ..schemas import (
     SettingsUpdate,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api", tags=["settings"])
 
 
 def _mask_secret(secret: str) -> str:
-    if not secret:
-        return ""
-    if len(secret) <= 8:
-        return "•" * len(secret)
-    return f"{secret[:4]}••••{secret[-4:]}"
+    return "••••••••" if secret else ""
 
 
 def _build_settings_read(settings_map: dict[str, str], allow_mock_tv: bool) -> SettingsRead:
@@ -86,18 +86,17 @@ async def test_immich_connection(
     session: AsyncSession = Depends(get_db_session),
 ) -> ImmichTestResult:
     settings_map = await get_setting_map(session)
-    url = normalize_immich_base_url(
-        payload.immich_url if payload.immich_url else settings_map.get("immich_url", "")
-    )
-    api_key = (
-        payload.immich_api_key.strip()
-        if payload.immich_api_key and payload.immich_api_key.strip()
-        else settings_map.get("immich_api_key", "").strip()
-    )
+    stored_url = normalize_immich_base_url(settings_map.get("immich_url", ""))
+    url = normalize_immich_base_url(payload.immich_url) if payload.immich_url else stored_url
+    api_key = (payload.immich_api_key or "").strip()
+    if not api_key and url == stored_url:
+        # The saved key is only ever sent to the saved server.
+        api_key = settings_map.get("immich_api_key", "").strip()
     if not url or not api_key:
         return ImmichTestResult(
             ok=False,
-            error="Please provide both an Immich server URL and an API key.",
+            error="Please provide both an Immich server URL and an API key "
+            "(the saved key is only used for the saved server URL).",
         )
 
     try:
@@ -109,7 +108,8 @@ async def test_immich_connection(
     except ImmichClientError as exc:
         return ImmichTestResult(ok=False, error=str(exc))
     except Exception as exc:  # noqa: BLE001
-        return ImmichTestResult(ok=False, error=f"Unexpected error: {exc}")
+        logger.warning("Immich connection test failed unexpectedly: %s", exc)
+        return ImmichTestResult(ok=False, error="Unexpected error while contacting Immich")
 
 
 @router.get("/immich/albums", response_model=list[ImmichAlbumSummary])

@@ -21,11 +21,7 @@ router = APIRouter(prefix="/api/home-assistant", tags=["home-assistant"])
 
 
 def _mask(secret: str) -> str:
-    if not secret:
-        return ""
-    if len(secret) <= 8:
-        return "•" * len(secret)
-    return f"{secret[:4]}••••{secret[-4:]}"
+    return "••••••••" if secret else ""
 
 
 def _build_ha_config_read(cfg: dict[str, str]) -> HomeAssistantConfigRead:
@@ -118,16 +114,18 @@ async def test_mqtt_connection(
     session: AsyncSession = Depends(get_db_session),
 ) -> HomeAssistantTestResult:
     cfg = await get_setting_map(session)
-    host = (payload.mqtt_host if payload.mqtt_host else cfg.get("mqtt_host", "")).strip()
-    port = payload.mqtt_port or int(cfg.get("mqtt_port", "1883") or 1883)
-    username = (
-        payload.mqtt_username if payload.mqtt_username is not None else cfg.get("mqtt_username", "")
-    )
-    password = (
-        payload.mqtt_password
-        if payload.mqtt_password and payload.mqtt_password.strip()
-        else cfg.get("mqtt_password", "")
-    )
+    stored_host = cfg.get("mqtt_host", "").strip()
+    stored_port = int(cfg.get("mqtt_port", "1883") or 1883)
+    host = (payload.mqtt_host if payload.mqtt_host else stored_host).strip()
+    port = payload.mqtt_port or stored_port
+    same_target = host == stored_host and port == stored_port
+    # Saved credentials are only ever sent to the saved broker.
+    username = payload.mqtt_username
+    if username is None:
+        username = cfg.get("mqtt_username", "") if same_target else ""
+    password = (payload.mqtt_password or "").strip() and payload.mqtt_password or ""
+    if not password and same_target:
+        password = cfg.get("mqtt_password", "")
     ok, message = await request.app.state.ha_service.test_mqtt(host, port, username, password)
     return HomeAssistantTestResult(ok=ok, message=message)
 
@@ -139,12 +137,12 @@ async def test_ha_api_connection(
     session: AsyncSession = Depends(get_db_session),
 ) -> HomeAssistantTestResult:
     cfg = await get_setting_map(session)
-    url = (payload.ha_url if payload.ha_url else cfg.get("ha_url", "")).strip()
-    token = (
-        payload.ha_token.strip()
-        if payload.ha_token and payload.ha_token.strip()
-        else cfg.get("ha_token", "").strip()
-    )
+    stored_url = cfg.get("ha_url", "").strip().rstrip("/")
+    url = (payload.ha_url.strip().rstrip("/") if payload.ha_url else stored_url)
+    token = (payload.ha_token or "").strip()
+    if not token and url == stored_url:
+        # The saved token is only ever sent to the saved Home Assistant URL.
+        token = cfg.get("ha_token", "").strip()
     ok, message = await request.app.state.ha_service.test_ha_api(url, token)
     return HomeAssistantTestResult(ok=ok, message=message)
 

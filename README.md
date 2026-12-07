@@ -47,6 +47,7 @@
    git clone https://github.com/Nornode/immich-samsung-the-frame.git
    cd immich-samsung-the-frame
    cp .env.example .env
+   mkdir -p data && chown -R 1000:1000 data   # container runs as an unprivileged user (override with PUID/PGID)
    docker compose up -d --build
    ```
 

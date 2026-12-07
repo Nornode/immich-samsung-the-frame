@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+MAX_DOWNLOAD_BYTES = 120 * 1024 * 1024
+# Bounds concurrent full-size downloads (each is held in memory and decoded).
+_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(3)
+
+
+def _seg(value: object) -> str:
+    """Escape a value for use as a single URL path segment."""
+    return quote(str(value), safe="")
+
 
 RAW_EXTENSIONS = frozenset(
     {
@@ -86,7 +98,7 @@ class ImmichClient:
                 "x-api-key": self.api_key,
             },
             timeout=self.timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             transport=self._transport,
         )
         return self
@@ -114,6 +126,11 @@ class ImmichClient:
                 f"Failed connecting to Immich at {self.base_url}: {exc}"
             ) from exc
 
+        if 300 <= resp.status_code < 400:
+            raise ImmichClientError(
+                f"Immich redirected the request (HTTP {resp.status_code}); "
+                "set the final server URL in Settings"
+            )
         if resp.status_code == 401:
             raise ImmichClientError("Immich rejected the API key (401 Unauthorized)")
         if resp.status_code == 403:
@@ -292,7 +309,7 @@ class ImmichClient:
 
     async def get_album_assets(self, album_id: str) -> list[dict[str, Any]]:
         """Fetch all assets inside a specific Immich album."""
-        resp = await self._request("GET", f"/api/albums/{album_id}")
+        resp = await self._request("GET", f"/api/albums/{_seg(album_id)}")
         data = resp.json()
         assets = data.get("assets", []) if isinstance(data, dict) else []
         return [a for a in assets if isinstance(a, dict)]
@@ -418,7 +435,7 @@ class ImmichClient:
 
     async def get_asset_details(self, asset_id: str) -> dict[str, Any]:
         """Fetch full metadata for a single Immich asset."""
-        resp = await self._request("GET", f"/api/assets/{asset_id}")
+        resp = await self._request("GET", f"/api/assets/{_seg(asset_id)}")
         data = resp.json()
         return data if isinstance(data, dict) else {}
 
@@ -461,19 +478,42 @@ class ImmichClient:
 
         if not prefer_preview:
             try:
-                resp = await self._request("GET", f"/api/assets/{asset_id}/original")
-                if resp.content:
-                    return resp.content
+                content = await self._download(f"/api/assets/{_seg(asset_id)}/original")
+                if content:
+                    return content
             except ImmichClientError as exc:
                 logger.warning(
                     "Original download failed for %s (%s), falling back to preview", asset_id, exc
                 )
 
-        preview_resp = await self._request(
-            "GET",
-            f"/api/assets/{asset_id}/thumbnail",
-            params={"size": "preview"},
+        content = await self._download(
+            f"/api/assets/{_seg(asset_id)}/thumbnail", params={"size": "preview"}
         )
-        if not preview_resp.content:
+        if not content:
             raise ImmichClientError(f"Empty image bytes returned for asset {asset_id}")
-        return preview_resp.content
+        return content
+
+    async def _download(self, path: str, **kwargs: Any) -> bytes:
+        """Stream a binary download, enforcing a size cap and a global concurrency limit."""
+        if not self.base_url or not self.api_key:
+            raise ImmichClientError("Immich URL and API key must be configured")
+        async with _DOWNLOAD_SEMAPHORE:
+            try:
+                async with self.client.stream("GET", path, **kwargs) as resp:
+                    if resp.status_code >= 300:
+                        raise ImmichClientError(
+                            f"Immich download failed with HTTP {resp.status_code} on {path}"
+                        )
+                    declared = int(resp.headers.get("content-length") or 0)
+                    if declared > MAX_DOWNLOAD_BYTES:
+                        raise ImmichClientError("Immich asset exceeds the maximum download size")
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > MAX_DOWNLOAD_BYTES:
+                            raise ImmichClientError(
+                                "Immich asset exceeds the maximum download size"
+                            )
+                    return bytes(buf)
+            except httpx.HTTPError as exc:
+                raise ImmichClientError(f"Failed downloading from Immich: {exc}") from exc

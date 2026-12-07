@@ -34,8 +34,13 @@ CMD ["sh", "-c", "ruff check backend tests && pytest -v"]
 FROM backend-base AS production
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
-RUN mkdir -p /data/tokens /data/previews
+# Run unprivileged; the UID/GID must own the mounted /data volume (see README).
+RUN groupadd --system --gid 1000 app \
+    && useradd --system --uid 1000 --gid app --no-create-home --shell /usr/sbin/nologin app \
+    && mkdir -p /data/tokens /data/previews \
+    && chown -R app:app /data
 VOLUME ["/data"]
+USER 1000:1000
 
 EXPOSE 8080
 

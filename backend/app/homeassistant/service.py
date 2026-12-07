@@ -719,13 +719,17 @@ class HomeAssistantService:
     def generate_ha_yaml(base_url: str, tvs: list[FrameTV]) -> str:
         """Generate copy-ready Home Assistant REST commands & sensors for registered TVs."""
         clean_base = base_url.strip().rstrip("/") or "http://frame-the-immich:8095"
+        def q(value: str) -> str:
+            # JSON strings are valid YAML double-quoted scalars; escapes neutralize injection.
+            return json.dumps(value, ensure_ascii=False)
+
         if not tvs:
             return (
                 "# Add at least one Frame TV in Frame the Immich first,\n"
                 "# or replace <TV_ID> below with your TV's UUID.\n"
                 "rest_command:\n"
                 "  frame_next_artwork:\n"
-                f'    url: "{clean_base}/api/tvs/<TV_ID>/rotate"\n'
+                f'    url: {q(f"{clean_base}/api/tvs/<TV_ID>/rotate")}\n'
                 '    method: POST\n'
                 '    content_type: "application/json"\n'
                 '    payload: \'{"force_wake": false}\'\n'
@@ -743,30 +747,30 @@ class HomeAssistantService:
             lines.extend(
                 [
                     f"  frame_{slug}_next_artwork:",
-                    f'    url: "{clean_base}/api/tvs/{tv.id}/rotate"',
+                    f'    url: {q(f"{clean_base}/api/tvs/{tv.id}/rotate")}',
                     "    method: POST",
                     '    content_type: "application/json"',
                     '    payload: \'{"force_wake": false}\'',
                     f"  frame_{slug}_wake_next_artwork:",
-                    f'    url: "{clean_base}/api/tvs/{tv.id}/rotate"',
+                    f'    url: {q(f"{clean_base}/api/tvs/{tv.id}/rotate")}',
                     "    method: POST",
                     '    content_type: "application/json"',
                     '    payload: \'{"force_wake": true}\'',
                     f"  frame_{slug}_capture_snapshot:",
-                    f'    url: "{clean_base}/api/tvs/{tv.id}/snapshots"',
+                    f'    url: {q(f"{clean_base}/api/tvs/{tv.id}/snapshots")}',
                     "    method: POST",
                     '    content_type: "application/json"',
                     '    payload: \'{"include_thumbnails": true}\'',
                     f"  frame_{slug}_restore_original:",
-                    f'    url: "{clean_base}/api/tvs/{tv.id}/restore-baseline"',
+                    f'    url: {q(f"{clean_base}/api/tvs/{tv.id}/restore-baseline")}',
                     "    method: POST",
                     '    content_type: "application/json"',
                     '    payload: \'{"pause_rotation": true, "cleanup_app_uploads": true}\'',
                     f"  frame_{slug}_pause:",
-                    f'    url: "{clean_base}/api/tvs/{tv.id}/pause"',
+                    f'    url: {q(f"{clean_base}/api/tvs/{tv.id}/pause")}',
                     "    method: POST",
                     f"  frame_{slug}_resume:",
-                    f'    url: "{clean_base}/api/tvs/{tv.id}/resume"',
+                    f'    url: {q(f"{clean_base}/api/tvs/{tv.id}/resume")}',
                     "    method: POST",
                 ]
             )
@@ -777,8 +781,8 @@ class HomeAssistantService:
             lines.extend(
                 [
                     "  - platform: rest",
-                    f'    name: "Frame the Immich {tv.name}"',
-                    f'    resource: "{clean_base}/api/tvs/{tv.id}"',
+                    f"    name: {q(f'Frame the Immich {tv.name}')}",
+                    f'    resource: {q(f"{clean_base}/api/tvs/{tv.id}")}',
                     "    scan_interval: 60",
                     '    value_template: "{{ value_json.last_status }}"',
                     "    json_attributes:",
