@@ -398,6 +398,41 @@ class ImmichClient:
             return [a for a in data if isinstance(a, dict)]
         return []
 
+    async def get_earliest_asset_year(
+        self, filters: dict[str, Any] | None = None
+    ) -> int | None:
+        """Return the earliest year of any matching image asset in Immich, or None."""
+        payload = self._build_common_filters(filters or {})
+        payload["order"] = "asc"
+        payload["size"] = 1
+        try:
+            resp = await self.client.post("/api/search/metadata", json=payload)
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        items: list[Any] = []
+        if isinstance(data, dict):
+            assets_block = data.get("assets")
+            if isinstance(assets_block, dict) and isinstance(assets_block.get("items"), list):
+                items = assets_block["items"]
+            elif isinstance(data.get("items"), list):
+                items = data["items"]
+        elif isinstance(data, list):
+            items = data
+        if not items or not isinstance(items[0], dict):
+            return None
+        asset = items[0]
+        exif = asset.get("exifInfo") or {}
+        raw = exif.get("dateTimeOriginal") or asset.get("fileCreatedAt") or ""
+        if len(str(raw)) >= 4:
+            try:
+                return int(str(raw)[:4])
+            except ValueError:
+                return None
+        return None
+
     async def get_memories_for_today(self, today: date | None = None) -> list[dict[str, Any]]:
         """Fetch Immich 'On This Day' memory assets matching today's month and day."""
         target = today or date.today()

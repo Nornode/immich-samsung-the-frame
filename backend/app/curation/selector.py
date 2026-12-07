@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -101,6 +102,34 @@ def _parse_asset_timestamp(asset: dict[str, Any]) -> float:
         return 0.0
 
 
+def _parse_iso_date(value: Any) -> date | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if len(raw) >= 10:
+        try:
+            return date.fromisoformat(raw[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _on_this_day_window(year: int, today: date, window_days: int) -> tuple[date, date] | None:
+    """Return inclusive (start_date, end_date) for `today`'s month/day in `year`."""
+    try:
+        center = date(year, today.month, today.day)
+    except ValueError:
+        # Feb 29 in a non-leap year: skip for exact-day mode, or center window on Feb 28 / Mar 1.
+        if window_days <= 0:
+            return None
+        return (
+            date(year, 2, 28) - timedelta(days=window_days - 1),
+            date(year, 3, 1) + timedelta(days=window_days - 1),
+        )
+    delta = timedelta(days=window_days)
+    return center - delta, center + delta
+
+
 class CurationSelector:
     """Selects eligible single landscape or paired portrait assets for a Frame TV."""
 
@@ -127,11 +156,39 @@ class CurationSelector:
             query = str(config.get("query") or "").strip()
             if not query:
                 return []
-            raw_assets = await self.immich.search_smart(query, filters=config, size=50)
+            if config.get("on_this_day"):
+                raw_assets = await self._fetch_on_this_day_candidates(
+                    "smart_search", config, query=query
+                )
+            else:
+                raw_assets = await self.immich.search_smart(query, filters=config, size=50)
         elif source_type == "memories":
-            raw_assets = await self.immich.get_memories_for_today()
+            query = str(config.get("query") or "").strip()
+            has_metadata_filters = any(
+                [
+                    config.get("is_favorite") is not None,
+                    bool(config.get("person_ids")),
+                    config.get("rating_min") is not None,
+                    bool(config.get("taken_after")),
+                    bool(config.get("taken_before")),
+                    bool(config.get("city")),
+                    bool(config.get("country")),
+                    int(config.get("on_this_day_window_days") or 0) > 0,
+                ]
+            )
+            if query:
+                raw_assets = await self._fetch_on_this_day_candidates(
+                    "smart_search", config, query=query
+                )
+            elif has_metadata_filters:
+                raw_assets = await self._fetch_on_this_day_candidates("random_filter", config)
+            else:
+                raw_assets = await self.immich.get_memories_for_today()
         elif source_type == "random_filter":
-            raw_assets = await self.immich.search_random(filters=config, size=50)
+            if config.get("on_this_day"):
+                raw_assets = await self._fetch_on_this_day_candidates("random_filter", config)
+            else:
+                raw_assets = await self.immich.search_random(filters=config, size=50)
         elif source_type == "recent":
             days = max(1, min(3650, int(config.get("recent_days") or 30)))
             cutoff = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -155,6 +212,74 @@ class CurationSelector:
                 continue
             deduped[str(asset_id)] = asset
         return list(deduped.values())
+
+    async def _fetch_on_this_day_candidates(
+        self,
+        source_type: str,
+        config: dict[str, Any],
+        query: str = "",
+        today: date | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query Immich across all past years for photos taken on `today`'s month/day."""
+        target = today or date.today()
+        if target.year <= 1:
+            return []
+
+        window_days = max(0, min(3, int(config.get("on_this_day_window_days") or 0)))
+        after_bound = _parse_iso_date(config.get("taken_after"))
+        before_bound = _parse_iso_date(config.get("taken_before"))
+
+        end_year = target.year - 1
+        if before_bound is not None and before_bound.year < end_year:
+            end_year = before_bound.year
+
+        if after_bound is not None:
+            start_year = after_bound.year
+        else:
+            earliest_year = await self.immich.get_earliest_asset_year(config)
+            start_year = earliest_year if earliest_year is not None else max(1970, target.year - 30)
+
+        if start_year > end_year:
+            return []
+
+        windows: list[tuple[date, date]] = []
+        for year in range(start_year, end_year + 1):
+            win = _on_this_day_window(year, target, window_days)
+            if win is None:
+                continue
+            start_d, end_d = win
+            if after_bound is not None and end_d < after_bound:
+                continue
+            if before_bound is not None and start_d > before_bound:
+                continue
+            if after_bound is not None and start_d < after_bound:
+                start_d = after_bound
+            if before_bound is not None and end_d > before_bound:
+                end_d = before_bound
+            if start_d <= end_d:
+                windows.append((start_d, end_d))
+
+        if not windows:
+            return []
+
+        sem = asyncio.Semaphore(6)
+
+        async def _query_window(start_d: date, end_d: date) -> list[dict[str, Any]]:
+            win_filters = {
+                **config,
+                "taken_after": f"{start_d.isoformat()}T00:00:00Z",
+                "taken_before": f"{end_d.isoformat()}T23:59:59Z",
+            }
+            async with sem:
+                if source_type == "smart_search":
+                    return await self.immich.search_smart(query, filters=win_filters, size=25)
+                return await self.immich.search_random(filters=win_filters, size=25)
+
+        batches = await asyncio.gather(*(_query_window(s, e) for s, e in windows))
+        combined: list[dict[str, Any]] = []
+        for batch in batches:
+            combined.extend(batch)
+        return combined
 
     async def _prioritize_unseen(
         self,

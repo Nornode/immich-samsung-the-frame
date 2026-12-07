@@ -148,6 +148,8 @@ class CurationSourceConfig(BaseModel):
     rating_min: int | None = Field(default=None, ge=1, le=5)
     taken_after: str | None = None
     taken_before: str | None = None
+    on_this_day: bool = False
+    on_this_day_window_days: int = Field(default=0, ge=0, le=3)
     recent_days: int = Field(default=30, ge=1, le=3650)
     city: str | None = None
     country: str | None = None

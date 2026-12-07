@@ -614,7 +614,7 @@ export function TVsPage({ settings, tvs, onRefresh }: TVsPageProps) {
             </legend>
             <div className="mt-2 grid gap-2 sm:grid-cols-3">
               {[
-                { value: "none", label: "Full-Bleed 16:9", desc: "Edge-to-edge 4K" },
+                { value: "none", label: "Full-Bleed 16:9", desc: "Edge-to-edge" },
                 { value: "rendered", label: "Gallery Matte", desc: "Rendered paper border" },
                 { value: "samsung", label: "Samsung Matte", desc: "Native TV matte" },
               ].map((opt) => (

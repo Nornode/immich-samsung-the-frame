@@ -19,7 +19,7 @@ interface SettingsPageProps {
 
 const REQUIRED_PERMISSIONS = [
   { scope: "asset.read", reason: "Search, filter, and read photo metadata & EXIF orientation" },
-  { scope: "asset.download", reason: "Download full-resolution originals for 4K rendering" },
+  { scope: "asset.download", reason: "Download full-resolution originals for rendering" },
   { scope: "asset.view", reason: "Fetch tone-mapped previews for RAW photos and fallbacks" },
   { scope: "album.read", reason: "List and sync your Immich albums" },
   { scope: "face.read", reason: "Read face bounding boxes so smart crop never cuts faces" },
@@ -204,7 +204,7 @@ export function SettingsPage({ settings, onRefresh }: SettingsPageProps) {
                 htmlFor="jpeg-quality"
                 className="block text-sm font-medium text-[var(--md-sys-color-on-surface)]"
               >
-                4K Output JPEG Quality ({jpegQuality})
+                Output JPEG Quality ({jpegQuality})
               </label>
               <input
                 id="jpeg-quality"
@@ -221,7 +221,7 @@ export function SettingsPage({ settings, onRefresh }: SettingsPageProps) {
                 className="mt-2 w-full accent-[var(--md-sys-color-primary)]"
               />
               <span className="mt-1 block text-xs text-[var(--md-sys-color-on-surface-variant)]">
-                92 with 4:4:4 chroma subsampling balances razor-sharp 4K detail and quick LAN
+                92 with 4:4:4 chroma subsampling balances razor-sharp detail and quick LAN
                 uploads.
               </span>
             </div>

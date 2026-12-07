@@ -42,6 +42,8 @@ const DEFAULT_CONFIG: CurationSourceConfig = {
   rating_min: null,
   taken_after: null,
   taken_before: null,
+  on_this_day: false,
+  on_this_day_window_days: 0,
   recent_days: 30,
   city: null,
   country: null,
@@ -98,6 +100,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
   const [config, setConfig] = useState<CurationSourceConfig>(DEFAULT_CONFIG);
 
   const [previewResult, setPreviewResult] = useState<PreviewComposeResult | null>(null);
+  const [previewSourceId, setPreviewSourceId] = useState<string | undefined>(undefined);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
@@ -172,6 +175,8 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
       ...src.config,
       album_ids: src.config.album_ids ?? [],
       person_ids: src.config.person_ids ?? [],
+      on_this_day: Boolean(src.config.on_this_day),
+      on_this_day_window_days: src.config.on_this_day_window_days ?? 0,
     });
     setAlbumQuery("");
     setModalOpen(true);
@@ -194,6 +199,11 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
           country: config.country?.trim() || null,
           taken_after: config.taken_after || null,
           taken_before: config.taken_before || null,
+          on_this_day: Boolean(config.on_this_day),
+          on_this_day_window_days:
+            config.on_this_day || sourceType === "memories"
+              ? (config.on_this_day_window_days ?? 0)
+              : 0,
         },
       };
       if (editing) {
@@ -243,6 +253,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
   }
 
   async function handlePreviewSource(srcId?: string) {
+    setPreviewSourceId(srcId);
     setPreviewBusy(true);
     setBanner(null);
     try {
@@ -258,7 +269,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
     } catch (err) {
       setBanner({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed generating 4K preview",
+        text: err instanceof Error ? err.message : "Failed generating preview",
       });
     } finally {
       setPreviewBusy(false);
@@ -426,11 +437,43 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
                       {src.source_type === "smart_search" && (
                         <span className="break-words">
                           Prompt: &ldquo;{src.config.query || ""}&rdquo;
+                          {src.config.on_this_day
+                            ? ` · On This Day${
+                                (src.config.on_this_day_window_days ?? 0) > 0
+                                  ? ` (±${src.config.on_this_day_window_days}d)`
+                                  : ""
+                              }`
+                            : ""}
                         </span>
                       )}
                       {src.source_type === "memories" && (
-                        <span>
-                          Shows Immich memories matching today&apos;s date (auto-falls back if empty)
+                        <span className="break-words">
+                          {src.config.query ? (
+                            <>
+                              Prompt: &ldquo;{src.config.query}&rdquo;
+                              {(src.config.on_this_day_window_days ?? 0) > 0
+                                ? ` · ±${src.config.on_this_day_window_days}d`
+                                : ""}
+                            </>
+                          ) : (src.config.on_this_day_window_days ?? 0) > 0 ||
+                            src.config.is_favorite ||
+                            src.config.city ||
+                            src.config.country ||
+                            (src.config.person_ids?.length ?? 0) > 0 ? (
+                            <>
+                              On This Day across all past years
+                              {(src.config.on_this_day_window_days ?? 0) > 0
+                                ? ` (±${src.config.on_this_day_window_days}d)`
+                                : ""}
+                              {src.config.is_favorite ? " · Favorites only" : ""}
+                              {src.config.city ? ` · ${src.config.city}` : ""}
+                            </>
+                          ) : (
+                            <>
+                              Shows Immich memories matching today&apos;s date (auto-falls back if
+                              empty)
+                            </>
+                          )}
                         </span>
                       )}
                       {src.source_type === "recent" && (
@@ -441,6 +484,13 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
                       {src.source_type === "random_filter" && (
                         <span>
                           {src.config.is_favorite ? "Favorites only" : "All matching photos"}
+                          {src.config.on_this_day
+                            ? ` · On This Day${
+                                (src.config.on_this_day_window_days ?? 0) > 0
+                                  ? ` (±${src.config.on_this_day_window_days}d)`
+                                  : ""
+                              }`
+                            : ""}
                           {src.config.city ? ` · ${src.config.city}` : ""}
                           {src.config.rating_min ? ` · ${src.config.rating_min}★+` : ""}
                         </span>
@@ -473,7 +523,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
                       className="md-btn-tonal inline-flex items-center gap-1.5 px-3.5 py-2 text-xs disabled:opacity-50"
                     >
                       <Eye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      Preview 4K
+                      Preview
                     </button>
                     <button
                       type="button"
@@ -679,12 +729,30 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
           )}
 
           {sourceType === "memories" && (
-            <div className="md-card-outlined space-y-3 rounded-2xl p-4">
+            <div className="md-card-outlined min-w-0 space-y-3 rounded-2xl p-4">
               <p className="text-sm text-[var(--md-sys-color-on-surface-variant)]">
                 Displays Immich{" "}
                 <strong className="text-[var(--md-sys-color-on-surface)]">On This Day</strong>{" "}
-                memories matching today&apos;s date (auto-falls back if empty).
+                memories matching today&apos;s date (auto-falls back if empty). Add an optional
+                CLIP prompt or metadata filters below to search across all past years on this day.
               </p>
+              <div>
+                <label
+                  htmlFor="memories-smart-query"
+                  className="block text-sm font-medium text-[var(--md-sys-color-on-surface)]"
+                >
+                  CLIP Semantic Search Prompt (Optional)
+                </label>
+                <input
+                  id="memories-smart-query"
+                  name="query"
+                  type="text"
+                  placeholder="Leave blank for Immich Memories, or e.g. photos of people and landscapes"
+                  value={config.query}
+                  onChange={(e) => setConfig({ ...config, query: e.target.value })}
+                  className="md-field mt-1.5 block w-full px-3.5 py-2.5 text-base sm:py-2 sm:text-sm"
+                />
+              </div>
             </div>
           )}
 
@@ -741,7 +809,6 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
           )}
 
           {sourceType !== "album" &&
-            sourceType !== "memories" &&
             sourceType !== "favorites" &&
             sourceType !== "recent" && (
               <fieldset className="md-card-outlined min-w-0 space-y-3 rounded-2xl p-4">
@@ -749,7 +816,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
                   Metadata Filters (Optional)
                 </legend>
 
-                <div className="flex flex-wrap gap-4">
+                <div className="flex flex-wrap items-center gap-4">
                   <label className="flex items-center gap-2 text-sm text-[var(--md-sys-color-on-surface)]">
                     <input
                       type="checkbox"
@@ -764,7 +831,50 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
                     />
                     Favorites only
                   </label>
+                  {sourceType !== "memories" && (
+                    <label className="flex items-center gap-2 text-sm text-[var(--md-sys-color-on-surface)]">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.on_this_day)}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            on_this_day: e.target.checked,
+                          })
+                        }
+                        className="h-4 w-4 accent-[var(--md-sys-color-primary)]"
+                      />
+                      On This Day (all past years)
+                    </label>
+                  )}
                 </div>
+
+                {(sourceType === "memories" || config.on_this_day) && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--md-sys-color-surface-container-low)] px-3 py-2">
+                    <span className="text-xs font-medium text-[var(--md-sys-color-on-surface-variant)]">
+                      Date window:
+                    </span>
+                    {[0, 1, 2, 3].map((days) => {
+                      const active = (config.on_this_day_window_days ?? 0) === days;
+                      return (
+                        <button
+                          key={days}
+                          type="button"
+                          onClick={() =>
+                            setConfig({ ...config, on_this_day_window_days: days })
+                          }
+                          className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                            active
+                              ? "bg-[var(--md-sys-color-primary)] text-[var(--md-sys-color-on-primary)]"
+                              : "border border-[var(--md-sys-color-outline-variant)] bg-[var(--md-sys-color-surface-container-lowest)] text-[var(--md-sys-color-on-surface)] hover:bg-[var(--md-sys-color-surface-container)]"
+                          }`}
+                        >
+                          {days === 0 ? "Exact day" : `±${days} ${days === 1 ? "day" : "days"}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <div className="grid min-w-0 gap-3 sm:grid-cols-2">
                   <div className="min-w-0">
@@ -1086,7 +1196,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
 
             <p className="text-xs text-[var(--md-sys-color-on-surface-variant)]">
               Applied only to photos from this source—gallery mattes stay untouched. Use{" "}
-              <strong className="text-[var(--md-sys-color-on-surface)]">Test &amp; Preview 4K</strong>{" "}
+              <strong className="text-[var(--md-sys-color-on-surface)]">Test &amp; Preview</strong>{" "}
               below to inspect the look before saving.
             </p>
           </fieldset>
@@ -1099,7 +1209,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
               className="md-btn-tonal inline-flex w-full items-center justify-center gap-1.5 px-4 py-2.5 text-sm disabled:opacity-50 sm:w-auto"
             >
               <Eye className="h-4 w-4" aria-hidden="true" />
-              {previewBusy ? "Composing…" : "Test & Preview 4K"}
+              {previewBusy ? "Composing…" : "Test & Preview"}
             </button>
 
             <div className="flex flex-col-reverse gap-2.5 sm:flex-row">
@@ -1124,7 +1234,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
 
       <Modal
         open={Boolean(previewResult)}
-        title="4K Composition Preview"
+        title="Composition Preview"
         onClose={() => setPreviewResult(null)}
         maxWidthClass="max-w-3xl"
       >
@@ -1135,12 +1245,23 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
               layoutMode={previewResult.layout_mode}
               caption={`${previewResult.source_name} — ${previewResult.asset_summary}`}
             />
-            <p className="md-card-filled rounded-2xl px-4 py-3 text-xs text-[var(--md-sys-color-on-surface-variant)]">
-              Composed at {previewResult.width} × {previewResult.height} (sRGB).{" "}
-              {previewResult.fit_fallback
-                ? "Smart crop preserved wide/tall faces using a gallery matte fit."
-                : "Ready to display on Samsung The Frame."}
-            </p>
+            <div className="md-card-filled flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-xs text-[var(--md-sys-color-on-surface-variant)]">
+              <span>
+                Composed at {previewResult.width} × {previewResult.height} (sRGB).{" "}
+                {previewResult.fit_fallback
+                  ? "Smart crop preserved wide/tall faces using a gallery matte fit."
+                  : "Ready to display on Samsung The Frame."}
+              </span>
+              <button
+                type="button"
+                disabled={previewBusy}
+                onClick={() => handlePreviewSource(previewSourceId)}
+                className="md-btn-tonal inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                {previewBusy ? "Re-generating…" : "Re-generate"}
+              </button>
+            </div>
           </div>
         )}
       </Modal>

@@ -11,7 +11,11 @@ import httpx
 import pytest
 
 from app.config import Settings
-from app.curation.selector import CurationSelector, NoEligibleAssetsError
+from app.curation.selector import (
+    CurationSelector,
+    NoEligibleAssetsError,
+    _on_this_day_window,
+)
 from app.database import create_engine_and_sessionmaker, init_db
 from app.immich.client import ImmichClient
 from app.models import AssetHistory, CurationSource, FrameTV
@@ -38,7 +42,13 @@ def _make_mock_immich_transport(state: dict) -> httpx.MockTransport:
         if path == "/api/memories":
             return httpx.Response(200, json=state.get("memories", []))
         if path == "/api/search/smart":
+            state.setdefault("smart_payloads", []).append(json.loads(request.content or b"{}"))
             return httpx.Response(200, json={"assets": {"items": state.get("smart_assets", [])}})
+        if path == "/api/search/metadata":
+            state.setdefault("metadata_payloads", []).append(json.loads(request.content or b"{}"))
+            earliest = state.get("earliest_asset")
+            items = [earliest] if earliest else []
+            return httpx.Response(200, json={"assets": {"items": items}})
         if path == "/api/search/random":
             state.setdefault("random_payloads", []).append(json.loads(request.content or b"{}"))
             return httpx.Response(200, json=state.get("random_assets", []))
@@ -308,3 +318,122 @@ async def test_recent_source_passes_taken_after_and_excludes_screenshots() -> No
         payload = state["random_payloads"][-1]
         assert "takenAfter" in payload
         assert payload["takenAfter"].endswith("Z")
+
+
+@pytest.mark.asyncio
+async def test_smart_search_on_this_day_queries_all_past_years() -> None:
+    today = date.today()
+    start_year = today.year - 2
+    state: dict = {
+        "earliest_asset": {
+            "id": "old-1",
+            "type": "IMAGE",
+            "exifInfo": {"dateTimeOriginal": f"{start_year}-03-15T12:00:00Z"},
+        },
+        "smart_assets": [
+            {
+                "id": "otd-1",
+                "type": "IMAGE",
+                "originalFileName": "Memory.jpg",
+                "exifInfo": {"exifImageWidth": 4000, "exifImageHeight": 3000},
+            }
+        ],
+    }
+    transport = _make_mock_immich_transport(state)
+
+    async with ImmichClient(
+        "http://immich.local:2283", "secret", transport=transport
+    ) as immich:
+        selector = CurationSelector(immich, rng=random.Random(1))
+        candidates = await selector.fetch_candidates_for_source(
+            "smart_search",
+            {
+                "query": "photos of people and landscapes",
+                "on_this_day": True,
+                "on_this_day_window_days": 0,
+            },
+        )
+        assert [c["id"] for c in candidates] == ["otd-1"]
+        assert len(state["metadata_payloads"]) == 1
+        assert state["metadata_payloads"][0]["order"] == "asc"
+        assert len(state["smart_payloads"]) == 2
+        queried_years = sorted(p["takenAfter"][:4] for p in state["smart_payloads"])
+        assert queried_years == [str(start_year), str(today.year - 1)]
+        for p in state["smart_payloads"]:
+            assert p["query"] == "photos of people and landscapes"
+            assert p["takenAfter"].endswith(f"-{today.month:02d}-{today.day:02d}T00:00:00Z")
+            assert p["takenBefore"].endswith(f"-{today.month:02d}-{today.day:02d}T23:59:59Z")
+
+
+@pytest.mark.asyncio
+async def test_random_filter_on_this_day_window_and_bounds() -> None:
+    today = date.today()
+    state: dict = {
+        "random_assets": [
+            {
+                "id": "win-1",
+                "type": "IMAGE",
+                "originalFileName": "Window.jpg",
+                "exifInfo": {"exifImageWidth": 4000, "exifImageHeight": 3000},
+            }
+        ],
+    }
+    transport = _make_mock_immich_transport(state)
+
+    async with ImmichClient(
+        "http://immich.local:2283", "secret", transport=transport
+    ) as immich:
+        selector = CurationSelector(immich, rng=random.Random(1))
+        candidates = await selector.fetch_candidates_for_source(
+            "random_filter",
+            {
+                "on_this_day": True,
+                "on_this_day_window_days": 2,
+                "taken_after": f"{today.year - 1}-01-01",
+            },
+        )
+        assert [c["id"] for c in candidates] == ["win-1"]
+        assert len(state["random_payloads"]) == 1
+        payload = state["random_payloads"][0]
+        assert payload["takenAfter"].startswith(f"{today.year - 1}-")
+        assert payload["takenBefore"].startswith(f"{today.year - 1}-")
+
+
+def test_on_this_day_window_handles_leap_day() -> None:
+    leap_today = date(2024, 2, 29)
+    assert _on_this_day_window(2023, leap_today, 0) is None
+    assert _on_this_day_window(2020, leap_today, 0) == (date(2020, 2, 29), date(2020, 2, 29))
+    assert _on_this_day_window(2023, leap_today, 1) == (date(2023, 2, 28), date(2023, 3, 1))
+
+
+@pytest.mark.asyncio
+async def test_memories_source_with_smart_query_uses_on_this_day_search() -> None:
+    today = date.today()
+    state: dict = {
+        "earliest_asset": {
+            "id": "old-1",
+            "type": "IMAGE",
+            "exifInfo": {"dateTimeOriginal": f"{today.year - 1}-05-01T12:00:00Z"},
+        },
+        "smart_assets": [
+            {
+                "id": "mem-smart-1",
+                "type": "IMAGE",
+                "originalFileName": "Landscape.jpg",
+                "exifInfo": {"exifImageWidth": 4000, "exifImageHeight": 3000},
+            }
+        ],
+    }
+    transport = _make_mock_immich_transport(state)
+
+    async with ImmichClient(
+        "http://immich.local:2283", "secret", transport=transport
+    ) as immich:
+        selector = CurationSelector(immich, rng=random.Random(1))
+        candidates = await selector.fetch_candidates_for_source(
+            "memories",
+            {"query": "photos of people and landscapes"},
+        )
+        assert [c["id"] for c in candidates] == ["mem-smart-1"]
+        assert len(state["smart_payloads"]) == 1
+        assert state["smart_payloads"][0]["query"] == "photos of people and landscapes"

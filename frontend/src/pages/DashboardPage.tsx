@@ -484,7 +484,7 @@ export function DashboardPage({
                     emptyMessage={
                       tv.sources_count === 0
                         ? "Add a curation source to begin rotating art"
-                        : "Tap Next Artwork to push your first 4K frame"
+                        : "Tap Next Artwork to push your first frame"
                     }
                   />
 
@@ -751,7 +751,7 @@ export function DashboardPage({
 
       <Modal
         open={Boolean(previewResult)}
-        title={`4K Frame Preview — ${previewTv?.name ?? ""}`}
+        title={`Frame Preview — ${previewTv?.name ?? ""}`}
         onClose={() => {
           setPreviewResult(null);
           setPreviewTv(null);
@@ -771,27 +771,38 @@ export function DashboardPage({
                 {previewResult.fit_fallback ? " (matted fit preserved all faces)" : ""}
               </span>
               {previewTv ? (
-                <button
-                  type="button"
-                  disabled={busyTvId === previewTv.id}
-                  onClick={async () => {
-                    const target = previewTv;
-                    const chosen = previewResult;
-                    setPreviewResult(null);
-                    setPreviewTv(null);
-                    await handleQueueNext(target, {
-                      asset_ids: chosen.asset_ids,
-                      layout_mode: chosen.layout_mode,
-                      source_id: chosen.source_id,
-                      source_name: chosen.source_name,
-                      asset_summary: chosen.asset_summary,
-                    });
-                  }}
-                  className="md-btn-filled inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
-                >
-                  <ListPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>Queue as Next Image</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busyTvId === previewTv.id}
+                    onClick={() => handlePreviewNext(previewTv)}
+                    className="md-btn-tonal inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    {busyTvId === previewTv.id ? "Re-generating…" : "Re-generate"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyTvId === previewTv.id}
+                    onClick={async () => {
+                      const target = previewTv;
+                      const chosen = previewResult;
+                      setPreviewResult(null);
+                      setPreviewTv(null);
+                      await handleQueueNext(target, {
+                        asset_ids: chosen.asset_ids,
+                        layout_mode: chosen.layout_mode,
+                        source_id: chosen.source_id,
+                        source_name: chosen.source_name,
+                        asset_summary: chosen.asset_summary,
+                      });
+                    }}
+                    className="md-btn-filled inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    <ListPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Queue as Next Image</span>
+                  </button>
+                </div>
               ) : (
                 <span>Preview only — not sent to TV</span>
               )}

@@ -159,6 +159,8 @@ export interface CurationSourceConfig {
   rating_min?: number | null;
   taken_after?: string | null;
   taken_before?: string | null;
+  on_this_day?: boolean;
+  on_this_day_window_days?: number;
   recent_days: number;
   city?: string | null;
   country?: string | null;

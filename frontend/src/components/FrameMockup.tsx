@@ -46,7 +46,7 @@ export function FrameMockup({
                 ? "Portrait Diptych"
                 : layoutMode === "matted_fit"
                   ? "Gallery Fit"
-                  : "16:9 4K"}
+                  : "16:9"}
             </span>
           )}
         </div>
