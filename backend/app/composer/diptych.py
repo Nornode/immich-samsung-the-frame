@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 from .edits import PhotoEditConfig, apply_photo_edits
@@ -42,28 +43,43 @@ def draw_gallery_bevel(
     h: int,
     matte_rgb: tuple[int, int, int],
 ) -> None:
-    """Draw a subtle 2px recessed gallery mat bevel around an artwork opening."""
-    luminance = 0.299 * matte_rgb[0] + 0.587 * matte_rgb[1] + 0.114 * matte_rgb[2]
-    if luminance > 64:
-        shadow = _adjust_rgb(matte_rgb, -24)
-        highlight = _adjust_rgb(matte_rgb, 14)
-    else:
-        shadow = _adjust_rgb(matte_rgb, -12)
-        highlight = _adjust_rgb(matte_rgb, 26)
+    """Render a realistic cut-mat (passepartout) around an artwork opening.
+
+    Draws, outside the photo: a 45-degree mitred bevel showing the white mat core
+    (lit from the upper left, so the bottom/right facets are brighter), a hairline
+    where the mat face meets the bevel, and a soft inner shadow cast onto the photo.
+    """
+    cw, ch = canvas.size
+    bw = max(5, int(round(min(cw, ch) * 0.0048)))  # bevel width (~10 px at 4K)
+    core = (252, 250, 245)
+    lit = core
+    shade = tuple(int(c * 0.93) for c in core)
 
     draw = ImageDraw.Draw(canvas)
-    # Outer recessed shadow on top & left, soft highlight on bottom & right
-    for offset in (1, 2):
-        draw.line([(x - offset, y - offset), (x + w + offset - 1, y - offset)], fill=shadow)
-        draw.line([(x - offset, y - offset), (x - offset, y + h + offset - 1)], fill=shadow)
-        draw.line(
-            [(x - offset, y + h + offset - 1), (x + w + offset - 1, y + h + offset - 1)],
-            fill=highlight,
-        )
-        draw.line(
-            [(x + w + offset - 1, y - offset), (x + w + offset - 1, y + h + offset - 1)],
-            fill=highlight,
-        )
+    x0, y0, x1, y1 = x, y, x + w, y + h  # photo rectangle [x0,x1) x [y0,y1)
+    ox0, oy0, ox1, oy1 = x0 - bw, y0 - bw, x1 + bw, y1 + bw
+    # Mitred facets (trapezoids meeting on the corner diagonals)
+    draw.polygon([(ox0, oy0), (ox1, oy0), (x1, y0), (x0, y0)], fill=shade)  # top
+    draw.polygon([(ox0, oy0), (x0, y0), (x0, y1), (ox0, oy1)], fill=shade)  # left
+    draw.polygon([(x0, y1), (x1, y1), (ox1, oy1), (ox0, oy1)], fill=lit)  # bottom
+    draw.polygon([(x1, y0), (ox1, oy0), (ox1, oy1), (x1, y1)], fill=lit)  # right
+
+    # Hairline where the mat face drops into the bevel
+    luminance = 0.299 * matte_rgb[0] + 0.587 * matte_rgb[1] + 0.114 * matte_rgb[2]
+    edge = _adjust_rgb(matte_rgb, -30 if luminance > 64 else 18)
+    draw.rectangle([ox0 - 1, oy0 - 1, ox1, oy1], outline=edge)
+
+    # Soft inner shadow from the mat onto the photo (stronger top/left)
+    sh = max(10, bw * 3)
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    top = np.clip(1.0 - ys / sh, 0, 1) ** 2
+    left = np.clip(1.0 - xs / sh, 0, 1) ** 2
+    bottom = np.clip(1.0 - (h - 1 - ys) / (sh * 0.5), 0, 1) ** 2
+    right = np.clip(1.0 - (w - 1 - xs) / (sh * 0.5), 0, 1) ** 2
+    alpha = np.clip(0.38 * np.maximum(top, left) + 0.14 * np.maximum(bottom, right), 0, 0.5)
+    region = np.asarray(canvas.crop((x0, y0, x1, y1)), dtype=np.float32)
+    region *= (1.0 - alpha)[..., None]
+    canvas.paste(Image.fromarray(region.astype(np.uint8), "RGB"), (x0, y0))
 
 
 def fit_image_in_opening(
