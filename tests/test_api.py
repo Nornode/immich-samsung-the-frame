@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 from pathlib import Path
+from typing import get_args
 
 import httpx
 import numpy as np
@@ -13,6 +14,7 @@ from PIL import Image
 
 from app.config import Settings
 from app.main import create_app
+from app.schemas import SourceType
 from app.tv.protocol import MockFrameTransport, TVPowerState
 
 
@@ -593,3 +595,40 @@ async def test_tv_photos_snapshot_curation_never_deleted_by_cleanup(tmp_path: Pa
             rot2 = await client.post(f"/api/tvs/{tv_id}/rotate", json={"force_wake": False})
             assert rot2.status_code == 200
             assert rot2.json()["cleaned_content_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_list_tv_sources_supports_all_source_types(tmp_path: Path) -> None:
+    """Ensure GET /api/tvs/{tv_id}/sources serializes every SourceType without 500s."""
+    cfg = Settings(data_dir=tmp_path, allow_mock_tv=True)
+    app = create_app(settings=cfg, immich_transport=_make_mock_immich())
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            tv_res = await client.post(
+                "/api/tvs",
+                json={
+                    "name": "Studio Frame",
+                    "ip_address": "192.168.1.56",
+                    "transport_type": "mock",
+                },
+            )
+            assert tv_res.status_code == 201
+            tv_id = tv_res.json()["id"]
+
+            expected_types = list(get_args(SourceType))
+            assert "favorites_of_favorites" in expected_types
+            assert "tv_photos" in expected_types
+
+            for st in expected_types:
+                create_res = await client.post(
+                    f"/api/tvs/{tv_id}/sources",
+                    json={"name": f"Source {st}", "source_type": st, "weight": 1, "config": {}},
+                )
+                assert create_res.status_code == 201, f"Failed creating {st}: {create_res.text}"
+
+            list_res = await client.get(f"/api/tvs/{tv_id}/sources")
+            assert list_res.status_code == 200
+            returned_types = [item["source_type"] for item in list_res.json()]
+            assert returned_types == expected_types
