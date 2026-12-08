@@ -17,6 +17,7 @@ import type {
   RotateResult,
   SettingsRead,
   SnapshotRestoreResult,
+  TVFavoriteRead,
   TVSnapshotDetail,
   TVSnapshotSummary,
   TVStatusResult,
@@ -158,6 +159,25 @@ export const api = {
     request<FrameTV>(`/api/tvs/${tvId}/source-override`, {
       method: "POST",
       body: JSON.stringify({ source_id: sourceId }),
+    }),
+
+  listTvFavorites: (tvId: string) =>
+    request<TVFavoriteRead[]>(`/api/tvs/${tvId}/favorites`),
+  addTvFavorites: (
+    tvId: string,
+    payload: {
+      asset_ids: string[];
+      asset_summary?: string | null;
+      preview_filename?: string | null;
+    },
+  ) =>
+    request<TVFavoriteRead[]>(`/api/tvs/${tvId}/favorites`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  removeTvFavorite: (tvId: string, assetId: string) =>
+    request<void>(`/api/tvs/${tvId}/favorites/${encodeURIComponent(assetId)}`, {
+      method: "DELETE",
     }),
 
   listSnapshots: (tvId: string) =>

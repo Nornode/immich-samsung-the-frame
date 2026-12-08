@@ -12,7 +12,9 @@ import {
   Shuffle,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Trash2,
+  Tv,
 } from "lucide-react";
 
 import { api } from "../api/client";
@@ -27,6 +29,8 @@ import type {
   ImmichPersonSummary,
   PreviewComposeResult,
   SourceType,
+  TVFavoriteRead,
+  TVSnapshotSummary,
 } from "../types";
 
 interface SourcesPageProps {
@@ -48,6 +52,9 @@ const DEFAULT_CONFIG: CurationSourceConfig = {
   city: null,
   country: null,
   exclude_screenshots: true,
+  require_immich_favorite: false,
+  snapshot_id: null,
+  tv_photo_category: "my_photos",
   grayscale: false,
   grain_intensity: 0,
   contrast: 0,
@@ -75,6 +82,16 @@ function getEditBadges(cfg: Partial<CurationSourceConfig>): string[] {
 const SOURCE_TYPES: { value: SourceType; label: string; desc: string }[] = [
   { value: "album", label: "Immich Album(s)", desc: "Curated albums from your library" },
   { value: "favorites", label: "Favorites", desc: "Your starred favorite photos" },
+  {
+    value: "favorites_of_favorites",
+    label: "Favorites of Favorites",
+    desc: "In-app starred TV favorites",
+  },
+  {
+    value: "tv_photos",
+    label: "Existing TV Photos",
+    desc: "Photos from a saved TV snapshot",
+  },
   { value: "smart_search", label: "CLIP Smart Search", desc: "Describe scenes with AI search" },
   { value: "memories", label: "On This Day", desc: "Immich Memories matching today" },
   { value: "recent", label: "Recent Photos", desc: "Photos taken in the last XX days" },
@@ -84,6 +101,8 @@ const SOURCE_TYPES: { value: SourceType; label: string; desc: string }[] = [
 export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
   const [selectedTvId, setSelectedTvId] = useState<string>(tvs[0]?.id ?? "");
   const [sources, setSources] = useState<CurationSource[]>([]);
+  const [tvFavorites, setTvFavorites] = useState<TVFavoriteRead[]>([]);
+  const [tvSnapshots, setTvSnapshots] = useState<TVSnapshotSummary[]>([]);
   const [albums, setAlbums] = useState<ImmichAlbumSummary[]>([]);
   const [people, setPeople] = useState<ImmichPersonSummary[]>([]);
   const [immichErr, setImmichErr] = useState<string | null>(null);
@@ -115,11 +134,19 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
   const loadSources = useCallback(async (tvId: string) => {
     if (!tvId) {
       setSources([]);
+      setTvFavorites([]);
+      setTvSnapshots([]);
       return;
     }
     try {
-      const list = await api.listSources(tvId);
+      const [list, favs, snaps] = await Promise.all([
+        api.listSources(tvId),
+        api.listTvFavorites(tvId).catch(() => [] as TVFavoriteRead[]),
+        api.listSnapshots(tvId).catch(() => [] as TVSnapshotSummary[]),
+      ]);
       setSources(list);
+      setTvFavorites(favs);
+      setTvSnapshots(snaps);
     } catch (err) {
       setBanner({
         kind: "error",
@@ -286,6 +313,10 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
         return <FolderHeart className="h-4 w-4 text-[var(--md-sys-color-primary)]" />;
       case "favorites":
         return <Heart className="h-4 w-4 text-[var(--md-sys-color-error)]" />;
+      case "favorites_of_favorites":
+        return <Star className="h-4 w-4 fill-amber-500 text-amber-500" />;
+      case "tv_photos":
+        return <Tv className="h-4 w-4 text-[var(--md-sys-color-primary)]" />;
       case "smart_search":
         return <Sparkles className="h-4 w-4 text-[var(--md-sys-color-primary)]" />;
       case "memories":
@@ -433,6 +464,28 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
                       )}
                       {src.source_type === "favorites" && (
                         <span>All starred favorite photos from your Immich library</span>
+                      )}
+                      {src.source_type === "favorites_of_favorites" && (
+                        <span>
+                          {tvFavorites.length} in-app starred TV{" "}
+                          {tvFavorites.length === 1 ? "favorite" : "favorites"}
+                          {src.config.require_immich_favorite
+                            ? " · Also requires Immich Favorite"
+                            : ""}
+                        </span>
+                      )}
+                      {src.source_type === "tv_photos" && (
+                        <span>
+                          Snapshot:{" "}
+                          {src.config.snapshot_id
+                            ? tvSnapshots.find((s) => s.id === src.config.snapshot_id)?.name ??
+                              src.config.snapshot_id.slice(0, 8)
+                            : "Baseline / Latest"}
+                          {" · "}
+                          {src.config.tv_photo_category === "all"
+                            ? "All TV art in snapshot"
+                            : "My Photos (MY-C0002)"}
+                        </span>
                       )}
                       {src.source_type === "smart_search" && (
                         <span className="break-words">
@@ -728,6 +781,131 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
             </div>
           )}
 
+          {sourceType === "favorites_of_favorites" && (
+            <div className="md-card-outlined space-y-3 rounded-2xl p-4">
+              <p className="text-sm text-[var(--md-sys-color-on-surface-variant)]">
+                Rotates through your{" "}
+                <strong className="text-[var(--md-sys-color-on-surface)]">
+                  {tvFavorites.length} starred TV{" "}
+                  {tvFavorites.length === 1 ? "favorite" : "favorites"}
+                </strong>{" "}
+                (star photos from the Dashboard, Upload Ledger, or Composition Preview).
+              </p>
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-[var(--md-sys-color-on-surface)]">
+                <input
+                  type="checkbox"
+                  checked={Boolean(config.require_immich_favorite)}
+                  onChange={(e) =>
+                    setConfig({ ...config, require_immich_favorite: e.target.checked })
+                  }
+                  className="h-4 w-4 accent-[var(--md-sys-color-primary)]"
+                />
+                <span>Also require photo to remain marked Favorite in Immich</span>
+              </label>
+
+              {tvFavorites.length > 0 && (
+                <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-xl border border-[var(--md-sys-color-outline-variant)] p-2">
+                  {tvFavorites.map((fav) => (
+                    <div
+                      key={fav.id}
+                      className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-[var(--md-sys-color-surface-container)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        {fav.preview_url && (
+                          <img
+                            src={fav.preview_url}
+                            alt={fav.asset_summary || fav.asset_id}
+                            className="h-8 w-14 shrink-0 rounded object-cover"
+                          />
+                        )}
+                        <span className="truncate text-[var(--md-sys-color-on-surface)]">
+                          {fav.asset_summary || fav.asset_id}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!selectedTvId) return;
+                          await api.removeTvFavorite(selectedTvId, fav.asset_id);
+                          setTvFavorites((prev) => prev.filter((f) => f.id !== fav.id));
+                        }}
+                        className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--md-sys-color-error)] hover:bg-[var(--md-sys-color-error-container)]"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {sourceType === "tv_photos" && (
+            <div className="md-card-outlined space-y-3 rounded-2xl p-4">
+              <p className="text-sm text-[var(--md-sys-color-on-surface-variant)]">
+                Displays existing photos already stored on your Frame TV using a saved{" "}
+                <strong className="text-[var(--md-sys-color-on-surface)]">TV Snapshot</strong>—no
+                re-upload needed, and never deleted by rolling cleanup.
+              </p>
+
+              {tvSnapshots.length === 0 ? (
+                <p className="rounded-xl bg-[var(--md-sys-color-error-container)] px-3 py-2 text-xs text-[var(--md-sys-color-on-error-container)]">
+                  No snapshots captured for this TV yet. Open Dashboard → Snapshots to capture one
+                  first.
+                </p>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="tv-photo-snapshot"
+                      className="block text-xs font-medium text-[var(--md-sys-color-on-surface-variant)]"
+                    >
+                      Source Snapshot
+                    </label>
+                    <select
+                      id="tv-photo-snapshot"
+                      value={config.snapshot_id ?? ""}
+                      onChange={(e) =>
+                        setConfig({ ...config, snapshot_id: e.target.value || null })
+                      }
+                      className="md-field mt-1 block w-full px-3 py-2 text-sm"
+                    >
+                      <option value="">Baseline / Latest Snapshot (Auto)</option>
+                      {tvSnapshots.map((snap) => (
+                        <option key={snap.id} value={snap.id}>
+                          {snap.name} ({snap.photo_count} photos
+                          {snap.is_baseline ? ", Baseline" : ""})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="tv-photo-category"
+                      className="block text-xs font-medium text-[var(--md-sys-color-on-surface-variant)]"
+                    >
+                      Photo Category
+                    </label>
+                    <select
+                      id="tv-photo-category"
+                      value={config.tv_photo_category ?? "my_photos"}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          tv_photo_category: e.target.value as "my_photos" | "all",
+                        })
+                      }
+                      className="md-field mt-1 block w-full px-3 py-2 text-sm"
+                    >
+                      <option value="my_photos">My Photos only (MY-C0002)</option>
+                      <option value="all">All TV Art in Snapshot</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {sourceType === "memories" && (
             <div className="md-card-outlined min-w-0 space-y-3 rounded-2xl p-4">
               <p className="text-sm text-[var(--md-sys-color-on-surface-variant)]">
@@ -810,6 +988,8 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
 
           {sourceType !== "album" &&
             sourceType !== "favorites" &&
+            sourceType !== "favorites_of_favorites" &&
+            sourceType !== "tv_photos" &&
             sourceType !== "recent" && (
               <fieldset className="md-card-outlined min-w-0 space-y-3 rounded-2xl p-4">
                 <legend className="px-1.5 text-sm font-medium text-[var(--md-sys-color-on-surface)]">
@@ -973,26 +1153,29 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
               </fieldset>
             )}
 
-          <div className="md-card-outlined rounded-2xl p-4">
-            <label className="flex cursor-pointer items-start gap-2.5 text-sm text-[var(--md-sys-color-on-surface)]">
-              <input
-                type="checkbox"
-                checked={config.exclude_screenshots}
-                onChange={(e) =>
-                  setConfig({ ...config, exclude_screenshots: e.target.checked })
-                }
-                className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--md-sys-color-primary)]"
-              />
-              <span>
-                <span className="block font-medium">Exclude screenshots</span>
-                <span className="block text-xs text-[var(--md-sys-color-on-surface-variant)]">
-                  Skip probable screenshots based on filename or folder path
+          {sourceType !== "tv_photos" && (
+            <div className="md-card-outlined rounded-2xl p-4">
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm text-[var(--md-sys-color-on-surface)]">
+                <input
+                  type="checkbox"
+                  checked={config.exclude_screenshots}
+                  onChange={(e) =>
+                    setConfig({ ...config, exclude_screenshots: e.target.checked })
+                  }
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--md-sys-color-primary)]"
+                />
+                <span>
+                  <span className="block font-medium">Exclude screenshots</span>
+                  <span className="block text-xs text-[var(--md-sys-color-on-surface-variant)]">
+                    Skip probable screenshots based on filename or folder path
+                  </span>
                 </span>
-              </span>
-            </label>
-          </div>
+              </label>
+            </div>
+          )}
 
-          <fieldset className="md-card-outlined min-w-0 space-y-4 rounded-2xl p-4">
+          {sourceType !== "tv_photos" && (
+            <fieldset className="md-card-outlined min-w-0 space-y-4 rounded-2xl p-4">
             <legend className="px-1.5 text-sm font-medium text-[var(--md-sys-color-on-surface)]">
               Photo Editing (Optional)
             </legend>
@@ -1200,6 +1383,7 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
               below to inspect the look before saving.
             </p>
           </fieldset>
+          )}
 
           <div className="flex flex-col gap-3 border-t border-[var(--md-sys-color-outline-variant)] pt-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             <button
@@ -1252,15 +1436,54 @@ export function SourcesPage({ tvs, onRefreshTVs }: SourcesPageProps) {
                   ? "Smart crop preserved wide/tall faces using a gallery matte fit."
                   : "Ready to display on Samsung The Frame."}
               </span>
-              <button
-                type="button"
-                disabled={previewBusy}
-                onClick={() => handlePreviewSource(previewSourceId)}
-                className="md-btn-tonal inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                {previewBusy ? "Re-generating…" : "Re-generate"}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedTvId &&
+                  previewResult.asset_ids.length > 0 &&
+                  (() => {
+                    const favIds = new Set(tvFavorites.map((f) => f.asset_id));
+                    const starred = previewResult.asset_ids.every((id) => favIds.has(id));
+                    return (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (starred) {
+                            await Promise.all(
+                              previewResult.asset_ids.map((id) =>
+                                api.removeTvFavorite(selectedTvId, id),
+                              ),
+                            );
+                          } else {
+                            await api.addTvFavorites(selectedTvId, {
+                              asset_ids: previewResult.asset_ids,
+                              asset_summary: previewResult.asset_summary,
+                            });
+                          }
+                          setTvFavorites(await api.listTvFavorites(selectedTvId));
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs ${
+                          starred ? "md-btn-tonal" : "md-btn-outlined"
+                        }`}
+                      >
+                        <Star
+                          className={`h-3.5 w-3.5 ${
+                            starred ? "fill-amber-500 text-amber-500" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                        {starred ? "Starred for TV" : "Favorite for TV"}
+                      </button>
+                    );
+                  })()}
+                <button
+                  type="button"
+                  disabled={previewBusy}
+                  onClick={() => handlePreviewSource(previewSourceId)}
+                  className="md-btn-tonal inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  {previewBusy ? "Re-generating…" : "Re-generate"}
+                </button>
+              </div>
             </div>
           </div>
         )}

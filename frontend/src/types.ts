@@ -1,7 +1,15 @@
 export type ModelYear = "auto" | "pre2022" | "2022_2023" | "2024_plus";
 export type TransportType = "samsung" | "mock";
 export type LandscapeMatteMode = "none" | "rendered" | "samsung";
-export type SourceType = "album" | "favorites" | "smart_search" | "memories" | "random_filter" | "recent";
+export type SourceType =
+  | "album"
+  | "favorites"
+  | "favorites_of_favorites"
+  | "tv_photos"
+  | "smart_search"
+  | "memories"
+  | "random_filter"
+  | "recent";
 
 export interface SettingsRead {
   immich_url: string;
@@ -53,7 +61,17 @@ export interface UploadLedgerRead {
   preview_url?: string | null;
   asset_summary?: string | null;
   uploaded_at: string;
+  is_managed_upload?: boolean;
   deleted_from_tv_at?: string | null;
+}
+
+export interface TVFavoriteRead {
+  id: string;
+  tv_id: string;
+  asset_id: string;
+  asset_summary?: string | null;
+  preview_url?: string | null;
+  created_at: string;
 }
 
 export interface QueuedArtworkRead {
@@ -165,6 +183,9 @@ export interface CurationSourceConfig {
   city?: string | null;
   country?: string | null;
   exclude_screenshots: boolean;
+  require_immich_favorite?: boolean;
+  snapshot_id?: string | null;
+  tv_photo_category?: "my_photos" | "all";
   grayscale: boolean;
   grain_intensity: number;
   contrast: number;

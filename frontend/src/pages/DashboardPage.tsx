@@ -14,6 +14,7 @@ import {
   Send,
   Shuffle,
   Sparkles,
+  Star,
   Sun,
   X,
 } from "lucide-react";
@@ -28,6 +29,7 @@ import type {
   FrameTV,
   PreviewComposeResult,
   SettingsRead,
+  TVFavoriteRead,
   UploadLedgerRead,
 } from "../types";
 
@@ -87,27 +89,86 @@ export function DashboardPage({
   } | null>(null);
   const [snapshotsTv, setSnapshotsTv] = useState<FrameTV | null>(null);
   const [sourcesByTv, setSourcesByTv] = useState<Record<string, CurationSource[]>>({});
+  const [favoritesByTv, setFavoritesByTv] = useState<Record<string, TVFavoriteRead[]>>({});
+  const [inspectedLedgerItem, setInspectedLedgerItem] = useState<UploadLedgerRead | null>(null);
+  const [favBusyKey, setFavBusyKey] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     (async () => {
-      const entries = await Promise.all(
-        tvs.map(async (tv) => {
-          try {
-            return [tv.id, await api.listSources(tv.id)] as const;
-          } catch {
-            return [tv.id, [] as CurationSource[]] as const;
-          }
-        }),
-      );
+      const [sourceEntries, favEntries] = await Promise.all([
+        Promise.all(
+          tvs.map(async (tv) => {
+            try {
+              return [tv.id, await api.listSources(tv.id)] as const;
+            } catch {
+              return [tv.id, [] as CurationSource[]] as const;
+            }
+          }),
+        ),
+        Promise.all(
+          tvs.map(async (tv) => {
+            try {
+              return [tv.id, await api.listTvFavorites(tv.id)] as const;
+            } catch {
+              return [tv.id, [] as TVFavoriteRead[]] as const;
+            }
+          }),
+        ),
+      ]);
       if (active) {
-        setSourcesByTv(Object.fromEntries(entries));
+        setSourcesByTv(Object.fromEntries(sourceEntries));
+        setFavoritesByTv(Object.fromEntries(favEntries));
       }
     })();
     return () => {
       active = false;
     };
   }, [tvs]);
+
+  function isAssetSetFavorited(tvId: string, assetIds: string[]): boolean {
+    if (assetIds.length === 0) return false;
+    const favSet = new Set((favoritesByTv[tvId] ?? []).map((f) => f.asset_id));
+    return assetIds.every((id) => favSet.has(id));
+  }
+
+  function extractPreviewFilename(previewUrl?: string | null): string | null {
+    if (!previewUrl) return null;
+    const parts = previewUrl.split("/api/previews/");
+    return parts.length === 2 ? parts[1] : null;
+  }
+
+  async function handleToggleFavorite(
+    tvId: string,
+    assetIds: string[],
+    assetSummary?: string | null,
+    previewUrl?: string | null,
+  ) {
+    if (assetIds.length === 0) return;
+    const key = `${tvId}:${assetIds.join(",")}`;
+    setFavBusyKey(key);
+    try {
+      const alreadyFav = isAssetSetFavorited(tvId, assetIds);
+      if (alreadyFav) {
+        await Promise.all(assetIds.map((aid) => api.removeTvFavorite(tvId, aid)));
+      } else {
+        await api.addTvFavorites(tvId, {
+          asset_ids: assetIds,
+          asset_summary: assetSummary ?? null,
+          preview_filename: extractPreviewFilename(previewUrl),
+        });
+      }
+      const updated = await api.listTvFavorites(tvId);
+      setFavoritesByTv((prev) => ({ ...prev, [tvId]: updated }));
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed updating TV favorite",
+      });
+    } finally {
+      setFavBusyKey(null);
+    }
+  }
 
   async function handleRestoreBaseline(tv: FrameTV) {
     setBusyTvId(tv.id);
@@ -608,6 +669,41 @@ export function DashboardPage({
                       <span className="truncate">Preview</span>
                     </button>
 
+                    {current && current.asset_ids.length > 0 && (() => {
+                      const starred = isAssetSetFavorited(tv.id, current.asset_ids);
+                      const favBusy = favBusyKey === `${tv.id}:${current.asset_ids.join(",")}`;
+                      return (
+                        <button
+                          type="button"
+                          disabled={busy || favBusy}
+                          onClick={() =>
+                            void handleToggleFavorite(
+                              tv.id,
+                              current.asset_ids,
+                              current.asset_summary,
+                              current.preview_url,
+                            )
+                          }
+                          title={
+                            starred
+                              ? "Remove from Favorites of Favorites"
+                              : "Add to Favorites of Favorites"
+                          }
+                          className={`inline-flex min-w-0 items-center justify-center gap-1.5 px-3 py-2 text-xs disabled:opacity-50 ${
+                            starred ? "md-btn-tonal" : "md-btn-outlined"
+                          }`}
+                        >
+                          <Star
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              starred ? "fill-amber-500 text-amber-500" : ""
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{starred ? "Starred" : "Favorite"}</span>
+                        </button>
+                      );
+                    })()}
+
                     <button
                       type="button"
                       disabled={busy}
@@ -772,6 +868,36 @@ export function DashboardPage({
               </span>
               {previewTv ? (
                 <div className="flex flex-wrap items-center gap-2">
+                  {previewResult.asset_ids.length > 0 && (() => {
+                    const starred = isAssetSetFavorited(previewTv.id, previewResult.asset_ids);
+                    const favBusy =
+                      favBusyKey === `${previewTv.id}:${previewResult.asset_ids.join(",")}`;
+                    return (
+                      <button
+                        type="button"
+                        disabled={favBusy}
+                        onClick={() =>
+                          void handleToggleFavorite(
+                            previewTv.id,
+                            previewResult.asset_ids,
+                            previewResult.asset_summary,
+                            null,
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50 ${
+                          starred ? "md-btn-tonal" : "md-btn-outlined"
+                        }`}
+                      >
+                        <Star
+                          className={`h-3.5 w-3.5 ${
+                            starred ? "fill-amber-500 text-amber-500" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                        {starred ? "Starred for TV" : "Favorite for TV"}
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     disabled={busyTvId === previewTv.id}
@@ -817,14 +943,16 @@ export function DashboardPage({
         onClose={() => {
           setHistoryTv(null);
           setLedgerStatus(null);
+          setInspectedLedgerItem(null);
         }}
-        maxWidthClass="max-w-3xl"
+        maxWidthClass="max-w-5xl"
       >
-        <div className="space-y-3">
+        <div className="space-y-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-xs text-[var(--md-sys-color-on-surface-variant)]">
               Frame the Immich only removes content IDs recorded in this ledger once uploads exceed
-              your rolling buffer. Personal artwork on the TV is untouched.
+              your rolling buffer. Personal artwork on the TV is untouched. Click any image to
+              inspect it full size.
             </p>
             <label className="flex shrink-0 items-center gap-2 text-xs text-[var(--md-sys-color-on-surface)]">
               <input
@@ -892,70 +1020,222 @@ export function DashboardPage({
               No uploads recorded yet.
             </p>
           ) : (
-            <ul className="divide-y divide-[var(--md-sys-color-outline-variant)]">
+            <div className="grid gap-4 sm:grid-cols-2">
               {historyItems.map((item) => {
                 const isRestoring = restoringLedgerId === item.id;
+                const isTvPhoto = item.is_managed_upload === false || item.layout_mode === "tv_photo";
+                const starred =
+                  historyTv && item.asset_ids.length > 0
+                    ? isAssetSetFavorited(historyTv.id, item.asset_ids)
+                    : false;
+                const favBusy =
+                  historyTv &&
+                  favBusyKey === `${historyTv.id}:${item.asset_ids.join(",")}`;
                 return (
-                  <li
+                  <div
                     key={item.id}
-                    className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:gap-4"
+                    className="md-card-outlined flex flex-col overflow-hidden rounded-2xl"
                   >
-                    <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
-                      <div className="h-14 w-24 shrink-0 overflow-hidden rounded-xl bg-[var(--md-sys-color-surface-container)]">
-                        {item.preview_url && (
+                    <button
+                      type="button"
+                      onClick={() => item.preview_url && setInspectedLedgerItem(item)}
+                      disabled={!item.preview_url}
+                      className="group relative aspect-video w-full overflow-hidden bg-[var(--md-sys-color-surface-container)] text-left focus:outline-none"
+                    >
+                      {item.preview_url ? (
+                        <>
                           <img
                             src={item.preview_url}
                             alt={item.asset_summary || item.content_id}
-                            className="h-full w-full object-cover"
+                            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
                           />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
+                          <span className="absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-full bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                            Enlarge
+                          </span>
+                        </>
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-xs text-[var(--md-sys-color-on-surface-variant)]">
+                          No preview cached
+                        </div>
+                      )}
+                    </button>
+
+                    <div className="flex flex-1 flex-col justify-between gap-3 p-3.5">
+                      <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <code className="truncate rounded-md bg-[var(--md-sys-color-surface-container)] px-1.5 py-0.5 text-xs font-medium text-[var(--md-sys-color-on-surface)]">
                             {item.content_id}
                           </code>
-                          <span
-                            className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                              item.deleted_from_tv_at
-                                ? "bg-[var(--md-sys-color-surface-container)] text-[var(--md-sys-color-on-surface-variant)]"
-                                : "bg-[var(--md-sys-color-tertiary-container)] text-[var(--md-sys-color-on-tertiary-container)]"
-                            }`}
-                          >
-                            {item.deleted_from_tv_at ? "Cleaned" : "On TV"}
-                          </span>
+                          {isTvPhoto ? (
+                            <span className="rounded-md bg-[var(--md-sys-color-secondary-container)] px-2 py-0.5 text-[11px] font-medium text-[var(--md-sys-color-on-secondary-container)]">
+                              TV Photo
+                            </span>
+                          ) : (
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                item.deleted_from_tv_at
+                                  ? "bg-[var(--md-sys-color-surface-container)] text-[var(--md-sys-color-on-surface-variant)]"
+                                  : "bg-[var(--md-sys-color-tertiary-container)] text-[var(--md-sys-color-on-tertiary-container)]"
+                              }`}
+                            >
+                              {item.deleted_from_tv_at ? "Cleaned" : "On TV"}
+                            </span>
+                          )}
+                          {item.source_name && (
+                            <span className="truncate text-[11px] font-medium text-[var(--md-sys-color-on-surface-variant)]">
+                              · {item.source_name}
+                            </span>
+                          )}
                         </div>
-                        <p className="mt-1 truncate text-xs text-[var(--md-sys-color-on-surface-variant)]">
+                        <p className="line-clamp-2 text-xs text-[var(--md-sys-color-on-surface)]">
                           {item.asset_summary || item.asset_ids.join(", ")}
                         </p>
                         <p className="text-[11px] text-[var(--md-sys-color-on-surface-variant)]">
                           {formatRelativeTime(item.uploaded_at)}
                         </p>
                       </div>
+
+                      <div className="flex flex-wrap items-center gap-2 border-t border-[var(--md-sys-color-outline-variant)]/60 pt-2.5">
+                        {historyTv && item.asset_ids.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(favBusy)}
+                            onClick={() =>
+                              void handleToggleFavorite(
+                                historyTv.id,
+                                item.asset_ids,
+                                item.asset_summary,
+                                item.preview_url,
+                              )
+                            }
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50 ${
+                              starred ? "md-btn-tonal" : "md-btn-outlined"
+                            }`}
+                          >
+                            <Star
+                              className={`h-3.5 w-3.5 ${
+                                starred ? "fill-amber-500 text-amber-500" : ""
+                              }`}
+                              aria-hidden="true"
+                            />
+                            {starred ? "Starred" : "Favorite"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={Boolean(restoringLedgerId) || !historyTv?.paired || isTvPhoto}
+                          onClick={() => void handleRestoreLedger(item)}
+                          title={
+                            isTvPhoto
+                              ? "Existing TV photos can be displayed from Snapshots"
+                              : item.deleted_from_tv_at
+                                ? "Re-upload from Immich and display on TV"
+                                : "Switch TV to this stored artwork"
+                          }
+                          className="md-btn-outlined ml-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
+                        >
+                          <RotateCcw
+                            className={`h-3.5 w-3.5 ${isRestoring ? "animate-spin" : ""}`}
+                            aria-hidden="true"
+                          />
+                          {isRestoring ? "Restoring…" : "Restore to TV"}
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={Boolean(restoringLedgerId) || !historyTv?.paired}
-                      onClick={() => void handleRestoreLedger(item)}
-                      title={
-                        item.deleted_from_tv_at
-                          ? "Re-upload from Immich and display on TV"
-                          : "Switch TV to this stored artwork"
-                      }
-                      className="md-btn-outlined inline-flex w-full shrink-0 items-center justify-center gap-1.5 px-4 py-2 text-xs disabled:opacity-50 sm:w-auto"
-                    >
-                      <RotateCcw
-                        className={`h-3.5 w-3.5 ${isRestoring ? "animate-spin" : ""}`}
-                        aria-hidden="true"
-                      />
-                      {isRestoring ? "Restoring…" : "Restore to TV"}
-                    </button>
-                  </li>
+                  </div>
                 );
               })}
-            </ul>
+            </div>
           )}
         </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(inspectedLedgerItem)}
+        title={
+          inspectedLedgerItem
+            ? `Artwork Preview — ${inspectedLedgerItem.content_id}`
+            : "Artwork Preview"
+        }
+        onClose={() => setInspectedLedgerItem(null)}
+        maxWidthClass="max-w-3xl"
+      >
+        {inspectedLedgerItem && (
+          <div className="space-y-4">
+            <FrameMockup
+              imageUrl={inspectedLedgerItem.preview_url}
+              layoutMode={inspectedLedgerItem.layout_mode}
+              caption={`${
+                inspectedLedgerItem.source_name ? `${inspectedLedgerItem.source_name} — ` : ""
+              }${inspectedLedgerItem.asset_summary || inspectedLedgerItem.content_id}`}
+            />
+            <div className="md-card-filled flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-xs text-[var(--md-sys-color-on-surface-variant)]">
+              <span>Uploaded: {formatRelativeTime(inspectedLedgerItem.uploaded_at)}</span>
+              {historyTv && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {inspectedLedgerItem.asset_ids.length > 0 && (() => {
+                    const starred = isAssetSetFavorited(
+                      historyTv.id,
+                      inspectedLedgerItem.asset_ids,
+                    );
+                    const favBusy =
+                      favBusyKey ===
+                      `${historyTv.id}:${inspectedLedgerItem.asset_ids.join(",")}`;
+                    return (
+                      <button
+                        type="button"
+                        disabled={Boolean(favBusy)}
+                        onClick={() =>
+                          void handleToggleFavorite(
+                            historyTv.id,
+                            inspectedLedgerItem.asset_ids,
+                            inspectedLedgerItem.asset_summary,
+                            inspectedLedgerItem.preview_url,
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50 ${
+                          starred ? "md-btn-tonal" : "md-btn-outlined"
+                        }`}
+                      >
+                        <Star
+                          className={`h-3.5 w-3.5 ${
+                            starred ? "fill-amber-500 text-amber-500" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                        {starred ? "Starred for TV" : "Favorite for TV"}
+                      </button>
+                    );
+                  })()}
+                  {inspectedLedgerItem.asset_ids.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busyTvId === historyTv.id}
+                      onClick={async () => {
+                        const targetTv = historyTv;
+                        const chosen = inspectedLedgerItem;
+                        setInspectedLedgerItem(null);
+                        setHistoryTv(null);
+                        await handleQueueNext(targetTv, {
+                          asset_ids: chosen.asset_ids,
+                          layout_mode: chosen.layout_mode,
+                          source_id: chosen.source_id,
+                          source_name: chosen.source_name,
+                          asset_summary: chosen.asset_summary,
+                        });
+                      }}
+                      className="md-btn-filled inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
+                    >
+                      <ListPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                      Queue as Next Image
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </Modal>
 
       <SnapshotsModal
