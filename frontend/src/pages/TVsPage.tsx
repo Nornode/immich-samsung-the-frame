@@ -31,12 +31,24 @@ interface TVsPageProps {
   onRefresh: () => Promise<void>;
 }
 
+// Approximations of the Samsung Frame's built-in matte colours (Samsung publishes no hex values)
 const MATTE_SWATCHES = [
-  { label: "Warm Gallery", hex: "#F4F1EA" },
-  { label: "Pure Polar", hex: "#FAFAFA" },
-  { label: "Soft Sand", hex: "#E7DFD3" },
-  { label: "Sage Linen", hex: "#DCE0D6" },
-  { label: "Obsidian", hex: "#18181B" },
+  { label: "Black", hex: "#1A1A1A" },
+  { label: "Neutral", hex: "#CFCBC2" },
+  { label: "Antique", hex: "#D6C9AE" },
+  { label: "Warm", hex: "#E6D9C2" },
+  { label: "Polar", hex: "#F2F2EF" },
+  { label: "Sand", hex: "#D9C7A8" },
+  { label: "Seafoam", hex: "#BFD4CB" },
+  { label: "Sage", hex: "#A9B49A" },
+  { label: "Burgundy", hex: "#6B2A33" },
+  { label: "Navy", hex: "#23304A" },
+  { label: "Apricot", hex: "#E8B58E" },
+  { label: "Byzantine", hex: "#7A3E6B" },
+  { label: "Lavender", hex: "#B9AED0" },
+  { label: "Red-orange", hex: "#C5503A" },
+  { label: "Sky blue", hex: "#A9C6DC" },
+  { label: "Turquoise", hex: "#3F9AA3" },
 ];
 
 const DEFAULT_FORM: FrameTVPayload = {
