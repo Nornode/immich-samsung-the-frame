@@ -11,15 +11,17 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
+from .api.routes_favorites import router as favorites_router
 from .api.routes_homeassistant import router as ha_router
 from .api.routes_settings import router as settings_router
 from .api.routes_snapshots import router as snapshots_router
 from .api.routes_sources import router as sources_router
 from .api.routes_tvs import router as tvs_router
 from .config import Settings, get_settings
-from .database import create_engine_and_sessionmaker, init_db
+from .database import create_engine_and_sessionmaker, get_setting_map, init_db
 from .homeassistant.service import HomeAssistantService
 from .scheduler import RotationScheduler
+from .security import host_from_url, install_origin_protection
 from .tv.manager import FrameTVManager
 
 
@@ -58,6 +60,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await init_db(engine, session_factory, cfg)
+        async with session_factory() as session:
+            saved = (await get_setting_map(session)).get("public_base_url", "")
+        if saved_host := host_from_url(saved):
+            app.state.trusted_hosts.add(saved_host)
         await scheduler.start()
         await ha_service.start()
         try:
@@ -81,9 +87,15 @@ def create_app(
     app.state.ha_service = ha_service
     app.state.immich_transport = immich_transport
 
+    extra_hosts = {h.strip().lower() for h in cfg.allowed_hosts.split(",") if h.strip()}
+    if public_host := host_from_url(cfg.public_base_url):
+        extra_hosts.add(public_host)
+    install_origin_protection(app, extra_hosts)
+
     app.include_router(settings_router)
     app.include_router(tvs_router)
     app.include_router(sources_router)
+    app.include_router(favorites_router)
     app.include_router(snapshots_router)
     app.include_router(ha_router)
 

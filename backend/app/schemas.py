@@ -27,7 +27,16 @@ UtcDatetime = Annotated[
 ModelYear = Literal["auto", "pre2022", "2022_2023", "2024_plus"]
 TransportType = Literal["samsung", "mock"]
 LandscapeMatteMode = Literal["none", "rendered", "samsung"]
-SourceType = Literal["album", "favorites", "smart_search", "memories", "random_filter", "recent"]
+SourceType = Literal[
+    "album",
+    "favorites",
+    "favorites_of_favorites",
+    "tv_photos",
+    "smart_search",
+    "memories",
+    "random_filter",
+    "recent",
+]
 
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -154,6 +163,9 @@ class CurationSourceConfig(BaseModel):
     city: str | None = None
     country: str | None = None
     exclude_screenshots: bool = True
+    require_immich_favorite: bool = False
+    snapshot_id: str | None = None
+    tv_photo_category: Literal["my_photos", "all"] = "my_photos"
     # Simple per-source photographic edits
     grayscale: bool = False
     grain_intensity: int = Field(default=0, ge=0, le=100)
@@ -272,6 +284,7 @@ class UploadLedgerRead(BaseModel):
     preview_url: str | None = None
     asset_summary: str | None = None
     uploaded_at: UtcDatetime
+    is_managed_upload: bool = True
     deleted_from_tv_at: UtcDatetime | None = None
 
 
@@ -465,6 +478,23 @@ class DisplayTVPhotoRequest(BaseModel):
     category_id: str | None = None
     matte_id: str | None = None
     pause_rotation: bool = True
+
+
+class TVFavoriteCreate(BaseModel):
+    asset_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]] = Field(
+        min_length=1, max_length=10
+    )
+    asset_summary: str | None = Field(default=None, max_length=500)
+    preview_filename: str | None = Field(default=None, max_length=255)
+
+
+class TVFavoriteRead(BaseModel):
+    id: str
+    tv_id: str
+    asset_id: str
+    asset_summary: str | None = None
+    preview_url: str | None = None
+    created_at: UtcDatetime
 
 
 class HomeAssistantConfigRead(BaseModel):

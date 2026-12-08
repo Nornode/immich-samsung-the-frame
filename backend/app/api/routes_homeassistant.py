@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +16,7 @@ from ..schemas import (
     HomeAssistantTestResult,
     HomeAssistantYamlResponse,
 )
+from ..security import host_from_url
 
 router = APIRouter(prefix="/api/home-assistant", tags=["home-assistant"])
 
@@ -44,6 +45,32 @@ def _build_ha_config_read(cfg: dict[str, str]) -> HomeAssistantConfigRead:
     )
 
 
+def _require_secret_for_new_target(
+    current: dict[str, str], payload: HomeAssistantConfigUpdate
+) -> None:
+    """Stored secrets must never follow a changed destination; the new secret is required."""
+    if (
+        payload.ha_url is not None
+        and payload.ha_url.strip().rstrip("/") != current.get("ha_url", "").rstrip("/")
+        and current.get("ha_token")
+        and not (payload.ha_token or "").strip()
+    ):
+        raise HTTPException(
+            status_code=400, detail="Re-enter the Home Assistant token when changing its URL"
+        )
+    mqtt_moved = (
+        payload.mqtt_host is not None
+        and payload.mqtt_host.strip() != current.get("mqtt_host", "")
+    ) or (
+        payload.mqtt_port is not None
+        and payload.mqtt_port != int(current.get("mqtt_port", "1883") or 1883)
+    )
+    if mqtt_moved and current.get("mqtt_password") and not (payload.mqtt_password or "").strip():
+        raise HTTPException(
+            status_code=400, detail="Re-enter the MQTT password when changing the broker"
+        )
+
+
 @router.get("/config", response_model=HomeAssistantConfigRead)
 async def get_ha_config(
     session: AsyncSession = Depends(get_db_session),
@@ -58,6 +85,8 @@ async def update_ha_config(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
 ) -> HomeAssistantConfigRead:
+    current = await get_setting_map(session)
+    _require_secret_for_new_target(current, payload)
     if payload.mqtt_enabled is not None:
         val = "true" if payload.mqtt_enabled else "false"
         await set_setting_value(session, "mqtt_enabled", val)
@@ -87,6 +116,8 @@ async def update_ha_config(
         )
 
     await session.commit()
+    if public_host := host_from_url(payload.public_base_url or ""):
+        request.app.state.trusted_hosts.add(public_host)
     await request.app.state.ha_service.reload()
     cfg = await get_setting_map(session)
     return _build_ha_config_read(cfg)

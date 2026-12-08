@@ -68,6 +68,17 @@ async def update_settings(
 ) -> SettingsRead:
     if payload.immich_url is not None:
         normalized = normalize_immich_base_url(payload.immich_url)
+        current = await get_setting_map(session)
+        new_key = (payload.immich_api_key or "").strip()
+        if (
+            normalized != normalize_immich_base_url(current.get("immich_url", ""))
+            and current.get("immich_api_key")
+            and not new_key
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Re-enter the Immich API key when changing the server URL",
+            )
         await set_setting_value(session, "immich_url", normalized)
     if payload.immich_api_key is not None and payload.immich_api_key.strip():
         await set_setting_value(session, "immich_api_key", payload.immich_api_key.strip())

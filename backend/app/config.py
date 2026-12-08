@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     ha_url: str = Field(default="")
     ha_token: str = Field(default="")
     public_base_url: str = Field(default="")
+    # Extra comma-separated hostnames allowed in the Host header (e.g. a reverse-proxy domain)
+    allowed_hosts: str = Field(default="")
 
     @property
     def db_path(self) -> Path:

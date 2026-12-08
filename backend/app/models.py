@@ -6,7 +6,16 @@ import json
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -92,6 +101,11 @@ class FrameTV(Base):
         cascade="all, delete-orphan",
         uselist=False,
     )
+    favorites: Mapped[list[TVFavoriteAsset]] = relationship(
+        back_populates="tv",
+        cascade="all, delete-orphan",
+        order_by="TVFavoriteAsset.created_at.desc()",
+    )
 
 
 class CurationSource(Base):
@@ -144,6 +158,7 @@ class TVUploadLedger(Base):
     uploaded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, index=True
     )
+    is_managed_upload: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     deleted_from_tv_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
@@ -250,9 +265,10 @@ class TVQueuedArtwork(Base):
     layout_mode: Mapped[str] = mapped_column(String(32), default="landscape", nullable=False)
     source_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     source_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    jpeg_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    jpeg_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     preview_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     asset_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tv_photo_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     queued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, index=True
     )
@@ -266,3 +282,33 @@ class TVQueuedArtwork(Base):
             return [str(x) for x in data] if isinstance(data, list) else []
         except json.JSONDecodeError:
             return []
+
+    @property
+    def tv_photo(self) -> dict | None:
+        if not self.tv_photo_json:
+            return None
+        try:
+            data = json.loads(self.tv_photo_json)
+            return data if isinstance(data, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+
+class TVFavoriteAsset(Base):
+    """Curated 'Favorites of Favorites' Immich assets starred in-app per Frame TV."""
+
+    __tablename__ = "tv_favorite_assets"
+    __table_args__ = (UniqueConstraint("tv_id", "asset_id", name="uq_tv_favorite_asset"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    tv_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("frame_tvs.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    asset_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    asset_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preview_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+
+    tv: Mapped[FrameTV] = relationship(back_populates="favorites")

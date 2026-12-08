@@ -318,7 +318,18 @@ class FrameTVManager:
                 immich_api_key = settings_map.get("immich_api_key", "").strip()
                 jpeg_quality = int(settings_map.get("jpeg_quality", "92") or 92)
 
-                if not immich_url or not immich_api_key:
+                active_sources = list(tv.sources)
+                if tv.active_source_override_id:
+                    matched = [
+                        s for s in active_sources if s.id == tv.active_source_override_id
+                    ]
+                    if matched:
+                        active_sources = matched
+
+                needs_immich = any(
+                    s.enabled and s.source_type != "tv_photos" for s in active_sources
+                )
+                if (not immich_url or not immich_api_key) and needs_immich:
                     msg = "Immich URL and API key must be configured in Settings"
                     tv.last_error = msg
                     await session.commit()
@@ -349,18 +360,26 @@ class FrameTVManager:
                         except Exception as snap_exc:  # noqa: BLE001
                             logger.debug("Pre-rotation baseline capture skipped: %s", snap_exc)
 
-                    active_sources = list(tv.sources)
-                    if tv.active_source_override_id:
-                        matched = [
-                            s for s in active_sources if s.id == tv.active_source_override_id
-                        ]
-                        if matched:
-                            active_sources = matched
-
-                    async with ImmichClient(
-                        immich_url, immich_api_key, transport=self._immich_transport
-                    ) as immich:
-                        selector = CurationSelector(immich)
+                    if immich_url and immich_api_key:
+                        async with ImmichClient(
+                            immich_url, immich_api_key, transport=self._immich_transport
+                        ) as immich:
+                            selector = CurationSelector(immich)
+                            batch = await selector.select_for_tv(
+                                session=session,
+                                tv_id=tv.id,
+                                sources=active_sources,
+                                portrait_pairing_enabled=tv.portrait_pairing_enabled,
+                            )
+                            raw_pairs = []
+                            if batch.kind == "immich":
+                                for asset, faces in zip(
+                                    batch.assets, batch.faces_per_asset, strict=True
+                                ):
+                                    raw_bytes = await immich.download_best_image(asset)
+                                    raw_pairs.append((raw_bytes, faces))
+                    else:
+                        selector = CurationSelector(None)
                         batch = await selector.select_for_tv(
                             session=session,
                             tv_id=tv.id,
@@ -368,9 +387,68 @@ class FrameTVManager:
                             portrait_pairing_enabled=tv.portrait_pairing_enabled,
                         )
                         raw_pairs = []
-                        for asset, faces in zip(batch.assets, batch.faces_per_asset, strict=True):
-                            raw_bytes = await immich.download_best_image(asset)
-                            raw_pairs.append((raw_bytes, faces))
+
+                    now = datetime.now(UTC)
+                    if batch.kind == "tv_photo" and batch.tv_photo is not None:
+                        photo = batch.tv_photo
+                        content_id = str(photo["content_id"])
+                        await transport.display_existing_photo(
+                            content_id=content_id,
+                            category_id=photo.get("category_id"),
+                            matte_id=photo.get("matte_id"),
+                        )
+                        preview_name = self._copy_snapshot_thumb_to_preview(
+                            tv.id,
+                            photo.get("snapshot_id"),
+                            photo.get("thumb_filename"),
+                        )
+                        snap_label = photo.get("snapshot_name") or "TV Snapshot"
+                        ledger = TVUploadLedger(
+                            tv_id=tv.id,
+                            content_id=content_id,
+                            asset_ids_json="[]",
+                            layout_mode="tv_photo",
+                            source_id=batch.source_id,
+                            source_name=batch.source_name,
+                            preview_filename=preview_name,
+                            asset_summary=f"TV Photo · {content_id} ({snap_label})",
+                            uploaded_at=now,
+                            is_managed_upload=False,
+                        )
+                        session.add(ledger)
+                        session.add(
+                            AssetHistory(
+                                tv_id=tv.id,
+                                asset_id=f"tv_photo:{content_id}",
+                                shown_at=now,
+                            )
+                        )
+                        tv.last_rotated_at = now
+                        tv.last_status = TVPowerState.ART_MODE.value
+                        tv.last_error = None
+                        await session.flush()
+
+                        cleaned_ids = await self._cleanup_expired_uploads(
+                            session, tv, transport, now
+                        )
+                        await session.commit()
+                        await session.refresh(ledger)
+                        await self._emit_tv_changed(
+                            tv.id,
+                            "rotated",
+                            {
+                                "content_id": content_id,
+                                "layout_mode": "tv_photo",
+                                "source_name": batch.source_name,
+                                "asset_summary": ledger.asset_summary,
+                            },
+                        )
+                        return RotateOutcome(
+                            status="rotated",
+                            message=f"Displayed existing TV photo ({content_id})",
+                            ledger_entry=ledger,
+                            cleaned_content_ids=cleaned_ids,
+                        )
 
                     style = StyleConfig(
                         landscape_matte_mode=tv.landscape_matte_mode,
@@ -400,7 +478,6 @@ class FrameTVManager:
                     self.settings.previews_dir.mkdir(parents=True, exist_ok=True)
                     preview_path.write_bytes(composed.preview_webp_bytes)
 
-                    now = datetime.now(UTC)
                     asset_ids = [str(a["id"]) for a in batch.assets]
                     ledger = TVUploadLedger(
                         tv_id=tv.id,
@@ -412,6 +489,7 @@ class FrameTVManager:
                         preview_filename=preview_name,
                         asset_summary=format_asset_summary(batch.assets),
                         uploaded_at=now,
+                        is_managed_upload=True,
                     )
                     session.add(ledger)
                     for asset_id in asset_ids:
@@ -451,6 +529,24 @@ class FrameTVManager:
                     await session.commit()
                     return RotateOutcome(status="error", message=str(exc))
 
+    def _copy_snapshot_thumb_to_preview(
+        self,
+        tv_id: str,
+        snapshot_id: str | None,
+        thumb_filename: str | None,
+        prefix: str = "tv",
+    ) -> str | None:
+        if not snapshot_id or not thumb_filename:
+            return None
+        src_path = self.settings.snapshots_dir / str(snapshot_id) / str(thumb_filename)
+        if not src_path.is_file():
+            return None
+        self.settings.previews_dir.mkdir(parents=True, exist_ok=True)
+        ext = src_path.suffix or ".jpg"
+        preview_name = f"{tv_id}_{prefix}_{uuid.uuid4().hex[:12]}{ext}"
+        shutil.copy2(src_path, self.settings.previews_dir / preview_name)
+        return preview_name
+
     async def _cleanup_expired_uploads(
         self,
         session: AsyncSession,
@@ -463,6 +559,7 @@ class FrameTVManager:
             select(TVUploadLedger)
             .where(
                 TVUploadLedger.tv_id == tv.id,
+                TVUploadLedger.is_managed_upload.is_(True),
                 TVUploadLedger.deleted_from_tv_at.is_(None),
             )
             .order_by(TVUploadLedger.uploaded_at.desc())
@@ -990,7 +1087,7 @@ class FrameTVManager:
                 immich_api_key = settings_map.get("immich_api_key", "").strip()
                 jpeg_quality = int(settings_map.get("jpeg_quality", "92") or 92)
 
-                if not immich_url or not immich_api_key:
+                if (not immich_url or not immich_api_key) and asset_ids:
                     raise ValueError("Immich URL and API key must be configured in Settings")
 
                 if asset_ids:
@@ -1035,10 +1132,30 @@ class FrameTVManager:
                         if matched:
                             active_sources = matched
 
-                    async with ImmichClient(
-                        immich_url, immich_api_key, transport=self._immich_transport
-                    ) as immich:
-                        selector = CurationSelector(immich)
+                    if immich_url and immich_api_key:
+                        async with ImmichClient(
+                            immich_url, immich_api_key, transport=self._immich_transport
+                        ) as immich:
+                            selector = CurationSelector(immich)
+                            batch = await selector.select_for_tv(
+                                session=session,
+                                tv_id=tv.id,
+                                sources=active_sources,
+                                portrait_pairing_enabled=tv.portrait_pairing_enabled,
+                            )
+                            raw_pairs = []
+                            if batch.kind == "immich":
+                                for asset, faces in zip(
+                                    batch.assets, batch.faces_per_asset, strict=True
+                                ):
+                                    raw_bytes = await immich.download_best_image(asset)
+                                    raw_pairs.append((raw_bytes, faces))
+                    else:
+                        if any(s.enabled and s.source_type != "tv_photos" for s in active_sources):
+                            raise ValueError(
+                                "Immich URL and API key must be configured in Settings"
+                            )
+                        selector = CurationSelector(None)
                         batch = await selector.select_for_tv(
                             session=session,
                             tv_id=tv.id,
@@ -1046,9 +1163,51 @@ class FrameTVManager:
                             portrait_pairing_enabled=tv.portrait_pairing_enabled,
                         )
                         raw_pairs = []
-                        for asset, faces in zip(batch.assets, batch.faces_per_asset, strict=True):
-                            raw_bytes = await immich.download_best_image(asset)
-                            raw_pairs.append((raw_bytes, faces))
+
+                    if batch.kind == "tv_photo" and batch.tv_photo is not None:
+                        photo = batch.tv_photo
+                        old_jpeg = tv.queued_artwork.jpeg_filename if tv.queued_artwork else None
+                        old_preview = (
+                            tv.queued_artwork.preview_filename if tv.queued_artwork else None
+                        )
+                        if tv.queued_artwork is not None:
+                            await session.delete(tv.queued_artwork)
+                            await session.flush()
+
+                        preview_name = self._copy_snapshot_thumb_to_preview(
+                            tv.id,
+                            photo.get("snapshot_id"),
+                            photo.get("thumb_filename"),
+                            prefix="queue_tv",
+                        )
+                        snap_label = photo.get("snapshot_name") or "TV Snapshot"
+                        now = datetime.now(UTC)
+                        queued = TVQueuedArtwork(
+                            tv_id=tv.id,
+                            asset_ids_json="[]",
+                            layout_mode="tv_photo",
+                            source_id=batch.source_id,
+                            source_name=batch.source_name,
+                            jpeg_filename=None,
+                            preview_filename=preview_name,
+                            asset_summary=f"TV Photo · {photo['content_id']} ({snap_label})",
+                            tv_photo_json=json.dumps(photo),
+                            queued_at=now,
+                        )
+                        session.add(queued)
+                        await session.commit()
+                        await session.refresh(queued)
+                        self.delete_queued_files(old_jpeg, old_preview)
+                        await self._emit_tv_changed(
+                            tv.id,
+                            "artwork_queued",
+                            {
+                                "layout_mode": queued.layout_mode,
+                                "source_name": queued.source_name,
+                                "asset_summary": queued.asset_summary,
+                            },
+                        )
+                        return queued
 
                     mode = batch.mode
                     source_edits = PhotoEditConfig.from_source_config(batch.source_config)
@@ -1146,8 +1305,59 @@ class FrameTVManager:
         queued: TVQueuedArtwork,
     ) -> RotateOutcome:
         """Upload and display a previously queued artwork while holding the TV lock."""
-        jpeg_path = self.settings.queue_dir / queued.jpeg_filename
-        if not jpeg_path.is_file():
+        tv_photo = queued.tv_photo
+        if queued.layout_mode == "tv_photo" and tv_photo is not None:
+            content_id = str(tv_photo["content_id"])
+            await transport.display_existing_photo(
+                content_id=content_id,
+                category_id=tv_photo.get("category_id"),
+                matte_id=tv_photo.get("matte_id"),
+            )
+            now = datetime.now(UTC)
+            ledger = TVUploadLedger(
+                tv_id=tv.id,
+                content_id=content_id,
+                asset_ids_json="[]",
+                layout_mode="tv_photo",
+                source_id=queued.source_id,
+                source_name=queued.source_name,
+                preview_filename=queued.preview_filename,
+                asset_summary=queued.asset_summary,
+                uploaded_at=now,
+                is_managed_upload=False,
+            )
+            session.add(ledger)
+            session.add(
+                AssetHistory(tv_id=tv.id, asset_id=f"tv_photo:{content_id}", shown_at=now)
+            )
+            tv.last_rotated_at = now
+            tv.last_status = TVPowerState.ART_MODE.value
+            tv.last_error = None
+            await session.delete(queued)
+            await session.flush()
+            cleaned_ids = await self._cleanup_expired_uploads(session, tv, transport, now)
+            await session.commit()
+            await session.refresh(ledger)
+            await self._emit_tv_changed(
+                tv.id,
+                "rotated",
+                {
+                    "content_id": content_id,
+                    "layout_mode": "tv_photo",
+                    "source_name": ledger.source_name,
+                    "asset_summary": ledger.asset_summary,
+                    "from_queue": True,
+                },
+            )
+            return RotateOutcome(
+                status="rotated",
+                message=f"Displayed queued TV photo ({content_id})",
+                ledger_entry=ledger,
+                cleaned_content_ids=cleaned_ids,
+            )
+
+        jpeg_path = self.settings.queue_dir / (queued.jpeg_filename or "")
+        if not queued.jpeg_filename or not jpeg_path.is_file():
             old_preview = queued.preview_filename
             await session.delete(queued)
             await session.commit()

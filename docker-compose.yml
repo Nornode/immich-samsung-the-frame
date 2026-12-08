@@ -51,3 +51,4 @@ services:
       - HA_URL=${HA_URL:-}
       - HA_TOKEN=${HA_TOKEN:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}

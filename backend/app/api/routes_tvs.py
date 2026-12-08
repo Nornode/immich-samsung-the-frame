@@ -51,6 +51,7 @@ def ledger_to_schema(entry: TVUploadLedger) -> UploadLedgerRead:
         preview_url=preview_url,
         asset_summary=entry.asset_summary,
         uploaded_at=entry.uploaded_at,
+        is_managed_upload=entry.is_managed_upload,
         deleted_from_tv_at=entry.deleted_from_tv_at,
     )
 

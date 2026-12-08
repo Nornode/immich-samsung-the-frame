@@ -13,7 +13,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..immich.client import ImmichClient
-from ..models import AssetHistory, CurationSource
+from ..models import AssetHistory, CurationSource, TVFavoriteAsset, TVSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +29,14 @@ class NoEligibleAssetsError(RuntimeError):
 class SelectionBatch:
     """Selected asset(s) and their detected faces ready for 4K composition."""
 
-    mode: str  # "landscape" | "diptych" | "matted_fit"
+    mode: str  # "landscape" | "diptych" | "matted_fit" | "tv_photo"
     source_id: str | None
     source_name: str
     assets: list[dict[str, Any]]
     faces_per_asset: list[list[dict[str, Any]]]
     source_config: dict[str, Any] = field(default_factory=dict)
+    kind: str = "immich"  # "immich" | "tv_photo"
+    tv_photo: dict[str, Any] | None = None
 
 
 def is_screenshot_asset(asset: dict[str, Any]) -> bool:
@@ -131,11 +133,116 @@ def _on_this_day_window(year: int, today: date, window_days: int) -> tuple[date,
 
 
 class CurationSelector:
-    """Selects eligible single landscape or paired portrait assets for a Frame TV."""
+    """Selects eligible single landscape, paired portrait, or TV snapshot assets for a Frame TV."""
 
-    def __init__(self, immich: ImmichClient, rng: random.Random | None = None) -> None:
+    def __init__(self, immich: ImmichClient | None, rng: random.Random | None = None) -> None:
         self.immich = immich
         self.rng = rng or random.Random()
+
+    def _require_immich(self) -> ImmichClient:
+        if self.immich is None:
+            raise RuntimeError("Immich client is required for Immich curation sources")
+        return self.immich
+
+    async def _fetch_favorites_of_favorites(
+        self,
+        session: AsyncSession,
+        tv_id: str | None,
+        config: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        if not tv_id:
+            return []
+        res = await session.execute(
+            select(TVFavoriteAsset.asset_id).where(TVFavoriteAsset.tv_id == tv_id)
+        )
+        asset_ids = [str(row[0]) for row in res.all() if row[0]]
+        if not asset_ids:
+            return []
+
+        immich = self._require_immich()
+        sem = asyncio.Semaphore(6)
+
+        async def _load_one(aid: str) -> dict[str, Any] | None:
+            async with sem:
+                try:
+                    return await immich.get_asset_details(aid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Failed loading TV favorite asset %s: %s", aid, exc)
+                    return None
+
+        loaded = await asyncio.gather(*(_load_one(aid) for aid in asset_ids))
+        require_immich_fav = bool(config.get("require_immich_favorite", False))
+        exclude_screenshots = config.get("exclude_screenshots", True)
+        deduped: dict[str, dict[str, Any]] = {}
+        for asset in loaded:
+            if not isinstance(asset, dict) or not asset.get("id"):
+                continue
+            if asset.get("type") and asset.get("type") != "IMAGE":
+                continue
+            if asset.get("isTrashed") or asset.get("isArchived"):
+                continue
+            if require_immich_fav and not asset.get("isFavorite"):
+                continue
+            if exclude_screenshots and is_screenshot_asset(asset):
+                continue
+            deduped[str(asset["id"])] = asset
+        return list(deduped.values())
+
+    async def _select_tv_photo_from_snapshot(
+        self,
+        session: AsyncSession,
+        source_tv_id: str | None,
+        history_tv_id: str | None,
+        config: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if not source_tv_id:
+            return None
+        snapshot_id = config.get("snapshot_id")
+        snap: TVSnapshot | None = None
+        if snapshot_id:
+            snap = await session.get(TVSnapshot, str(snapshot_id))
+            if snap is not None and snap.tv_id != source_tv_id:
+                snap = None
+        if snap is None:
+            res = await session.execute(
+                select(TVSnapshot)
+                .where(TVSnapshot.tv_id == source_tv_id)
+                .order_by(TVSnapshot.is_baseline.desc(), TVSnapshot.created_at.desc())
+                .limit(1)
+            )
+            snap = res.scalar_one_or_none()
+        if snap is None:
+            return None
+
+        category_filter = str(config.get("tv_photo_category") or "my_photos")
+        candidates: list[dict[str, Any]] = []
+        for photo in snap.photos:
+            cid = str(photo.get("content_id") or "").strip()
+            if not cid or photo.get("is_app_upload"):
+                continue
+            if category_filter == "my_photos":
+                cat = str(photo.get("category_id") or "")
+                if cat != "MY-C0002" and not cid.startswith("MY_F"):
+                    continue
+            candidates.append(
+                {
+                    "id": f"tv_photo:{cid}",
+                    "content_id": cid,
+                    "category_id": photo.get("category_id"),
+                    "matte_id": photo.get("matte_id"),
+                    "portrait_matte_id": photo.get("portrait_matte_id"),
+                    "image_date": photo.get("image_date"),
+                    "width": photo.get("width"),
+                    "height": photo.get("height"),
+                    "thumb_filename": photo.get("thumb_filename"),
+                    "snapshot_id": snap.id,
+                    "snapshot_name": snap.name,
+                }
+            )
+        if not candidates:
+            return None
+        prioritized = await self._prioritize_unseen(session, history_tv_id, candidates)
+        return prioritized[0]
 
     async def fetch_candidates_for_source(
         self, source_type: str, config: dict[str, Any]
@@ -355,8 +462,10 @@ class CurationSelector:
         sources: list[CurationSource],
         portrait_pairing_enabled: bool = True,
         ad_hoc_source: tuple[str, str, dict[str, Any]] | None = None,
+        source_tv_id: str | None = None,
     ) -> SelectionBatch:
-        """Select next landscape or portrait-pair artwork from configured sources."""
+        """Select next landscape, portrait-pair, or TV snapshot artwork from configured sources."""
+        effective_tv_id = source_tv_id or tv_id
         if ad_hoc_source is not None:
             src_type, src_name, src_cfg = ad_hoc_source
             source_attempts: list[tuple[str | None, str, str, dict[str, Any]]] = [
@@ -370,7 +479,36 @@ class CurationSelector:
             source_attempts = [(s.id, s.name, s.source_type, s.config) for s in ordered]
 
         for source_id, source_name, src_type, src_cfg in source_attempts:
-            candidates = await self.fetch_candidates_for_source(src_type, src_cfg)
+            if src_type == "tv_photos":
+                chosen_tv_photo = await self._select_tv_photo_from_snapshot(
+                    session=session,
+                    source_tv_id=effective_tv_id,
+                    history_tv_id=tv_id,
+                    config=src_cfg,
+                )
+                if chosen_tv_photo is None:
+                    logger.info("Source '%s' (tv_photos) returned 0 snapshot photos", source_name)
+                    continue
+                return SelectionBatch(
+                    mode="tv_photo",
+                    source_id=source_id,
+                    source_name=source_name,
+                    assets=[],
+                    faces_per_asset=[],
+                    source_config=src_cfg,
+                    kind="tv_photo",
+                    tv_photo=chosen_tv_photo,
+                )
+
+            if src_type == "favorites_of_favorites":
+                candidates = await self._fetch_favorites_of_favorites(
+                    session=session,
+                    tv_id=effective_tv_id,
+                    config=src_cfg,
+                )
+            else:
+                candidates = await self.fetch_candidates_for_source(src_type, src_cfg)
+
             if not candidates:
                 logger.info("Source '%s' (%s) returned 0 image candidates", source_name, src_type)
                 continue

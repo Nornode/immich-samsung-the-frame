@@ -13,6 +13,7 @@ from PIL import Image
 
 from app.config import Settings
 from app.main import create_app
+from app.tv.protocol import MockFrameTransport, TVPowerState
 
 
 def _make_mock_immich() -> httpx.MockTransport:
@@ -425,3 +426,170 @@ async def test_immich_test_fallback_probing_when_api_keys_me_unavailable(tmp_pat
             assert statuses["face.read"] == "missing"
             assert statuses["memory.read"] == "missing"
             assert statuses["asset.download"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_tv_favorites_of_favorites_crud_preview_and_rotation(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 1080), (70, 110, 150)).save(buf, format="JPEG", quality=90)
+    sample_jpeg = buf.getvalue()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/assets/fav-1":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "fav-1",
+                    "type": "IMAGE",
+                    "originalFileName": "Sunset.jpg",
+                    "isFavorite": True,
+                    "exifInfo": {"exifImageWidth": 4000, "exifImageHeight": 3000},
+                },
+            )
+        if path == "/api/assets/fav-2":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "fav-2",
+                    "type": "IMAGE",
+                    "originalFileName": "UnstarredInImmich.jpg",
+                    "isFavorite": False,
+                    "exifInfo": {"exifImageWidth": 4000, "exifImageHeight": 3000},
+                },
+            )
+        if path == "/api/faces":
+            return httpx.Response(200, json=[])
+        if path.endswith("/original"):
+            return httpx.Response(200, content=sample_jpeg, headers={"content-type": "image/jpeg"})
+        return httpx.Response(404, json={})
+
+    cfg = Settings(data_dir=tmp_path, allow_mock_tv=True)
+    app = create_app(settings=cfg, immich_transport=httpx.MockTransport(handler))
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.put(
+                "/api/settings",
+                json={"immich_url": "http://immich.local:2283", "immich_api_key": "k"},
+            )
+            tv_res = await client.post(
+                "/api/tvs",
+                json={"name": "Den Frame", "ip_address": "192.168.1.55", "transport_type": "mock"},
+            )
+            tv_id = tv_res.json()["id"]
+            mock_tv = MockFrameTransport(
+                initial_state=TVPowerState.ART_MODE,
+                preexisting_ids=["MY_F0001"],
+            )
+            app.state.tv_manager.register_mock_transport(tv_id, mock_tv)
+            await client.post(f"/api/tvs/{tv_id}/pair", json={"timeout_seconds": 5})
+
+            # Add two TV favorites
+            add_res = await client.post(
+                f"/api/tvs/{tv_id}/favorites",
+                json={"asset_ids": ["fav-1", "fav-2"], "asset_summary": "Best Shots"},
+            )
+            assert add_res.status_code == 201
+            assert len(add_res.json()) == 2
+
+            # Create favorites_of_favorites source requiring Immich favorite -> only fav-1 eligible
+            src_res = await client.post(
+                f"/api/tvs/{tv_id}/sources",
+                json={
+                    "name": "Best of Best",
+                    "source_type": "favorites_of_favorites",
+                    "weight": 5,
+                    "config": {"require_immich_favorite": True},
+                },
+            )
+            assert src_res.status_code == 201
+            src_id = src_res.json()["id"]
+
+            prev_res = await client.post(
+                "/api/preview/compose",
+                json={"tv_id": tv_id, "source_id": src_id},
+            )
+            assert prev_res.status_code == 200
+            assert prev_res.json()["asset_ids"] == ["fav-1"]
+
+            rot_res = await client.post(f"/api/tvs/{tv_id}/rotate", json={"force_wake": False})
+            assert rot_res.status_code == 200
+            assert rot_res.json()["status"] == "rotated"
+            assert rot_res.json()["upload"]["asset_ids"] == ["fav-1"]
+
+            # Delete fav-1 from TV favorites
+            del_res = await client.delete(f"/api/tvs/{tv_id}/favorites/fav-1")
+            assert del_res.status_code == 204
+            list_res = await client.get(f"/api/tvs/{tv_id}/favorites")
+            assert [f["asset_id"] for f in list_res.json()] == ["fav-2"]
+
+
+@pytest.mark.asyncio
+async def test_tv_photos_snapshot_curation_never_deleted_by_cleanup(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=tmp_path, allow_mock_tv=True)
+    app = create_app(settings=cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            tv_res = await client.post(
+                "/api/tvs",
+                json={
+                    "name": "Bedroom Frame",
+                    "ip_address": "192.168.1.56",
+                    "transport_type": "mock",
+                    "keep_uploads": 1,
+                },
+            )
+            tv_id = tv_res.json()["id"]
+            mock_tv = MockFrameTransport(
+                initial_state=TVPowerState.ART_MODE,
+                preexisting_ids=["MY_F0001"],
+            )
+            app.state.tv_manager.register_mock_transport(tv_id, mock_tv)
+            await client.post(f"/api/tvs/{tv_id}/pair", json={"timeout_seconds": 5})
+
+            # Capture a snapshot of mock TV's existing photos (MY_F0001, SAM_0001)
+            snap_res = await client.post(
+                f"/api/tvs/{tv_id}/snapshots",
+                json={"name": "Baseline TV Art", "is_baseline": True, "include_thumbnails": True},
+            )
+            assert snap_res.status_code == 201
+            snap_id = snap_res.json()["id"]
+
+            # Create tv_photos source filtered to MY-C0002
+            src_res = await client.post(
+                f"/api/tvs/{tv_id}/sources",
+                json={
+                    "name": "My Existing TV Art",
+                    "source_type": "tv_photos",
+                    "weight": 3,
+                    "config": {"snapshot_id": snap_id, "tv_photo_category": "my_photos"},
+                },
+            )
+            assert src_res.status_code == 201
+            src_id = src_res.json()["id"]
+
+            # Preview works even without Immich configured
+            prev_res = await client.post(
+                "/api/preview/compose",
+                json={"tv_id": tv_id, "source_id": src_id},
+            )
+            assert prev_res.status_code == 200
+            assert prev_res.json()["layout_mode"] == "tv_photo"
+            assert prev_res.json()["preview_data_url"].startswith("data:image/jpeg;base64,")
+
+            # Rotate displays existing TV photo and records non-managed ledger row
+            rot1 = await client.post(f"/api/tvs/{tv_id}/rotate", json={"force_wake": False})
+            assert rot1.status_code == 200
+            assert rot1.json()["status"] == "rotated"
+            upload = rot1.json()["upload"]
+            assert upload["content_id"] == "MY_F0001"
+            assert upload["is_managed_upload"] is False
+
+            # Rotating again does not clean up MY_F0001
+            rot2 = await client.post(f"/api/tvs/{tv_id}/rotate", json={"force_wake": False})
+            assert rot2.status_code == 200
+            assert rot2.json()["cleaned_content_ids"] == []

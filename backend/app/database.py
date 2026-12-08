@@ -64,6 +64,23 @@ async def init_db(
                 text("ALTER TABLE frame_tvs ADD COLUMN active_source_override_id VARCHAR(36)")
             )
 
+        ledger_cols_res = await conn.execute(text("PRAGMA table_info(tv_upload_ledger)"))
+        ledger_cols = {row[1] for row in ledger_cols_res.all()}
+        if "is_managed_upload" not in ledger_cols:
+            await conn.execute(
+                text(
+                    "ALTER TABLE tv_upload_ledger "
+                    "ADD COLUMN is_managed_upload BOOLEAN NOT NULL DEFAULT 1"
+                )
+            )
+
+        queued_cols_res = await conn.execute(text("PRAGMA table_info(tv_queued_artworks)"))
+        queued_cols = {row[1] for row in queued_cols_res.all()}
+        if "tv_photo_json" not in queued_cols:
+            await conn.execute(
+                text("ALTER TABLE tv_queued_artworks ADD COLUMN tv_photo_json TEXT")
+            )
+
     async with session_factory() as session:
         await _seed_setting_if_empty(session, "immich_url", settings.immich_url.strip())
         await _seed_setting_if_empty(session, "immich_api_key", settings.immich_api_key.strip())

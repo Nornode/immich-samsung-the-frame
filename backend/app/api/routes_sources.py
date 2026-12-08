@@ -144,11 +144,6 @@ async def preview_compose(
     immich_url = settings_map.get("immich_url", "").strip()
     immich_api_key = settings_map.get("immich_api_key", "").strip()
     jpeg_quality = int(settings_map.get("jpeg_quality", "92") or 92)
-    if not immich_url or not immich_api_key:
-        raise HTTPException(
-            status_code=400,
-            detail="Immich URL and API key must be configured in Settings first",
-        )
 
     tv: FrameTV | None = None
     if payload.tv_id:
@@ -179,6 +174,17 @@ async def preview_compose(
             detail="Provide source_id, source_type, or tv_id with configured sources",
         )
 
+    needs_immich = (
+        ad_hoc_source[0] != "tv_photos"
+        if ad_hoc_source is not None
+        else any(s.enabled and s.source_type != "tv_photos" for s in sources)
+    )
+    if (not immich_url or not immich_api_key) and needs_immich:
+        raise HTTPException(
+            status_code=400,
+            detail="Immich URL and API key must be configured in Settings first",
+        )
+
     fields_set = payload.model_fields_set
     style = StyleConfig(
         landscape_matte_mode=(
@@ -204,26 +210,78 @@ async def preview_compose(
         else tv.portrait_pairing_enabled
     )
 
+    source_tv_id = tv.id if tv is not None else None
     try:
-        async with ImmichClient(
-            immich_url, immich_api_key, transport=request.app.state.immich_transport
-        ) as immich:
-            selector = CurationSelector(immich)
+        if immich_url and immich_api_key:
+            async with ImmichClient(
+                immich_url, immich_api_key, transport=request.app.state.immich_transport
+            ) as immich:
+                selector = CurationSelector(immich)
+                batch = await selector.select_for_tv(
+                    session=session,
+                    tv_id=None,  # Previews never mutate AssetHistory
+                    sources=sources,
+                    portrait_pairing_enabled=pairing,
+                    ad_hoc_source=ad_hoc_source,
+                    source_tv_id=source_tv_id,
+                )
+                raw_pairs = []
+                if batch.kind == "immich":
+                    for asset, faces in zip(batch.assets, batch.faces_per_asset, strict=True):
+                        raw_bytes = await immich.download_best_image(asset)
+                        raw_pairs.append((raw_bytes, faces))
+        else:
+            selector = CurationSelector(None)
             batch = await selector.select_for_tv(
                 session=session,
-                tv_id=None,  # Previews never mutate AssetHistory
+                tv_id=None,
                 sources=sources,
                 portrait_pairing_enabled=pairing,
                 ad_hoc_source=ad_hoc_source,
+                source_tv_id=source_tv_id,
             )
             raw_pairs = []
-            for asset, faces in zip(batch.assets, batch.faces_per_asset, strict=True):
-                raw_bytes = await immich.download_best_image(asset)
-                raw_pairs.append((raw_bytes, faces))
     except NoEligibleAssetsError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ImmichClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if batch.kind == "tv_photo" and batch.tv_photo is not None:
+        photo = batch.tv_photo
+        content_id = str(photo["content_id"])
+        snap_id = str(photo.get("snapshot_id") or "")
+        thumb_name = photo.get("thumb_filename")
+        data_url = ""
+        if snap_id and thumb_name:
+            thumb_path = request.app.state.settings.snapshots_dir / snap_id / str(thumb_name)
+            if thumb_path.is_file():
+                encoded_jpg = base64.b64encode(thumb_path.read_bytes()).decode("ascii")
+                data_url = f"data:image/jpeg;base64,{encoded_jpg}"
+        if not data_url:
+            svg = (
+                "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1920 1080'>"
+                "<rect width='1920' height='1080' fill='#1c1b1f'/>"
+                "<text x='960' y='520' fill='#e6e1e5' font-size='48' "
+                f"font-family='sans-serif' text-anchor='middle'>TV Photo · {content_id}</text>"
+                "<text x='960' y='590' fill='#cac4d0' font-size='28' "
+                "font-family='sans-serif' text-anchor='middle'>"
+                "Thumbnail not captured in snapshot</text>"
+                "</svg>"
+            )
+            encoded_svg = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+            data_url = f"data:image/svg+xml;base64,{encoded_svg}"
+        snap_label = photo.get("snapshot_name") or "TV Snapshot"
+        return PreviewComposeResult(
+            layout_mode="tv_photo",
+            preview_data_url=data_url,
+            source_id=batch.source_id,
+            source_name=batch.source_name,
+            asset_ids=[],
+            asset_summary=f"TV Photo · {content_id} ({snap_label})",
+            width=int(photo.get("width") or 3840),
+            height=int(photo.get("height") or 2160),
+            fit_fallback=False,
+        )
 
     composed = await asyncio.to_thread(
         compose_frame_artwork,

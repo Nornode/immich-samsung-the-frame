@@ -253,3 +253,105 @@ async def test_secrets_are_fully_masked(tmp_path: Path) -> None:
     for fragment in ["ABCD", "KLMN", "TOKE", "OKEN", "PASS", "ret1"]:
         assert fragment not in blob
     assert s["has_api_key"] and h["has_ha_token"] and h["has_mqtt_password"]
+
+
+# --- 7. saving a new target must not carry the stored secret along -------------------------
+
+
+@pytest.mark.asyncio
+async def test_changing_immich_url_requires_new_key(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), await _client(app) as c:
+        await c.put(
+            "/api/settings",
+            json={"immich_url": "http://immich.local:2283", "immich_api_key": "stored-key-1"},
+        )
+        res = await c.put("/api/settings", json={"immich_url": "http://evil.test"})
+        assert res.status_code == 400
+        assert (await c.get("/api/settings")).json()["immich_url"] == "http://immich.local:2283"
+        same = await c.put("/api/settings", json={"immich_url": "http://immich.local:2283/api"})
+        assert same.status_code == 200
+        moved = await c.put(
+            "/api/settings", json={"immich_url": "http://new.local", "immich_api_key": "new-key-2"}
+        )
+        assert moved.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_changing_ha_targets_requires_new_secret(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), await _client(app) as c:
+        url = "/api/home-assistant/config"
+        await c.put(
+            url,
+            json={
+                "ha_url": "http://ha.local:8123",
+                "ha_token": "stored-ha-token-1",
+                "mqtt_host": "mqtt.local",
+                "mqtt_password": "stored-mqtt-pass",
+            },
+        )
+        assert (await c.put(url, json={"ha_url": "http://evil.test"})).status_code == 400
+        assert (await c.put(url, json={"mqtt_host": "evil.test"})).status_code == 400
+        assert (await c.put(url, json={"mqtt_port": 9999})).status_code == 400
+        assert (await c.put(url, json={"ha_url": "http://ha.local:8123/"})).status_code == 200
+        same_broker = await c.put(url, json={"mqtt_host": "mqtt.local", "mqtt_port": 1883})
+        assert same_broker.status_code == 200
+        ok = await c.put(url, json={"ha_url": "http://ha2.local", "ha_token": "another-token-22"})
+        assert ok.status_code == 200
+        cfg = (await c.get(url)).json()
+    assert cfg["ha_url"] == "http://ha2.local"
+    assert cfg["mqtt_host"] == "mqtt.local"
+
+
+# --- 8. DNS rebinding / cross-site request protection ---------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rebinding_host_is_rejected(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), await _client(app) as c:
+        for host in ["evil.example.com", "frame.attacker.net:8095"]:
+            assert (await c.get("/api/settings", headers={"host": host})).status_code == 403
+        for host in ["localhost:8095", "192.168.1.5:8095", "[::1]:8095", "frame-the-immich:8080",
+                     "nas.local", "test"]:
+            assert (await c.get("/api/health", headers={"host": host})).status_code == 200, host
+
+
+@pytest.mark.asyncio
+async def test_public_base_url_host_is_trusted(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), await _client(app) as c:
+        hdr = {"host": "frame.example.com"}
+        assert (await c.get("/api/health", headers=hdr)).status_code == 403
+        await c.put(
+            "/api/home-assistant/config", json={"public_base_url": "https://frame.example.com"}
+        )
+        assert (await c.get("/api/health", headers=hdr)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_cross_origin_writes_are_rejected(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), await _client(app) as c:
+        body = {"jpeg_quality": 90}
+        evil = await c.put("/api/settings", json=body, headers={"origin": "http://evil.test"})
+        assert evil.status_code == 403
+        same = await c.put("/api/settings", json=body, headers={"origin": "http://test"})
+        assert same.status_code == 200
+        # Reads and origin-less (curl / Home Assistant) writes keep working.
+        read = await c.get("/api/settings", headers={"origin": "http://evil.test"})
+        assert read.status_code == 200
+        assert (await c.put("/api/settings", json=body)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_non_json_bodies_are_rejected(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.router.lifespan_context(app), await _client(app) as c:
+        res = await c.put(
+            "/api/settings", content='{"jpeg_quality": 90}', headers={"content-type": "text/plain"}
+        )
+        assert res.status_code == 415
+        empty = await c.post("/api/tvs/none/pause")
+        assert empty.status_code == 404
