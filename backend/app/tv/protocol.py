@@ -73,6 +73,10 @@ class FrameTVTransport(ABC):
         """Probe current TV power & Art Mode state without waking or interrupting."""
 
     @abstractmethod
+    async def get_current_artwork(self) -> dict[str, Any]:
+        """Return currently displayed artwork metadata (content_id, matte_id, etc.)."""
+
+    @abstractmethod
     async def upload_image(self, jpeg_bytes: bytes, matte: str = "none") -> str:
         """Upload a 4K JPEG to TV Art Mode storage and return its content_id."""
 
@@ -110,6 +114,14 @@ class FrameTVTransport(ABC):
         matte_id: str | None = None,
     ) -> None:
         """Switch the TV to display an existing photo already stored on it."""
+
+    @abstractmethod
+    async def list_existing_photos(self) -> list[dict[str, Any]]:
+        """Return metadata for existing artwork currently stored on the TV."""
+
+    @abstractmethod
+    async def get_photo_thumbnails(self, content_ids: list[str]) -> dict[str, bytes]:
+        """Fetch thumbnail JPEG bytes for the given content_ids directly from the TV."""
 
 
 class SamsungWSFrameTransport(FrameTVTransport):
@@ -527,6 +539,94 @@ class SamsungWSFrameTransport(FrameTVTransport):
             f"Failed capturing snapshot from {self.host}: {last_err}"
         )
 
+    async def list_existing_photos(self) -> list[dict[str, Any]]:
+        last_err: Exception | None = None
+        for port in self._candidate_ports():
+            art = SamsungTVAsyncArt(
+                host=self.host,
+                port=port,
+                token_file=self._token_path_str(),
+                timeout=20,
+                name=self.client_name,
+            )
+            try:
+                await asyncio.wait_for(art.start_listening(), timeout=12.0)
+
+                cur_cid = ""
+                try:
+                    cur = await asyncio.wait_for(art.get_current(), timeout=8.0)
+                    if isinstance(cur, dict):
+                        cur_cid = str(cur.get("content_id") or "")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "get_current failed during list_existing_photos on %s: %s",
+                        self.host,
+                        exc,
+                    )
+
+                avail = await asyncio.wait_for(art.available(), timeout=15.0)
+                photos: list[dict[str, Any]] = []
+                if isinstance(avail, list):
+                    for it in avail:
+                        if isinstance(it, dict) and it.get("content_id"):
+                            norm = self._normalize_photo_item(it)
+                            norm["is_current"] = norm["content_id"] == cur_cid
+                            photos.append(norm)
+                return photos
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                logger.warning("list_existing_photos failed on %s:%s: %s", self.host, port, exc)
+            finally:
+                try:
+                    await art.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        raise FrameTVTransportError(
+            f"Failed listing existing photos from {self.host}: {last_err}"
+        )
+
+    async def get_photo_thumbnails(self, content_ids: list[str]) -> dict[str, bytes]:
+        if not content_ids:
+            return {}
+        last_err: Exception | None = None
+        for port in self._candidate_ports():
+            art = SamsungTVAsyncArt(
+                host=self.host,
+                port=port,
+                token_file=self._token_path_str(),
+                timeout=20,
+                name=self.client_name,
+            )
+            try:
+                await asyncio.wait_for(art.start_listening(), timeout=12.0)
+                thumbnails: dict[str, bytes] = {}
+                for idx in range(0, len(content_ids), 10):
+                    chunk = content_ids[idx : idx + 10]
+                    try:
+                        thumbs = await asyncio.wait_for(
+                            art.get_thumbnail(chunk, as_dict=True), timeout=20.0
+                        )
+                        if isinstance(thumbs, dict):
+                            for cid, raw_bytes in thumbs.items():
+                                if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                                    thumbnails[str(cid)] = bytes(raw_bytes)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Thumbnail batch failed on %s: %s", self.host, exc)
+                return thumbnails
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                logger.warning("get_photo_thumbnails failed on %s:%s: %s", self.host, port, exc)
+            finally:
+                try:
+                    await art.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        raise FrameTVTransportError(
+            f"Failed fetching thumbnails from {self.host}: {last_err}"
+        )
+
     @staticmethod
     def _parse_category_num(category_id: Any) -> int:
         raw = str(category_id or "MY-C0002")
@@ -703,6 +803,32 @@ class SamsungWSFrameTransport(FrameTVTransport):
             f"Failed displaying existing photo {content_id} on {self.host}: {last_err}"
         )
 
+    async def get_current_artwork(self) -> dict[str, Any]:
+        for port in self._candidate_ports():
+            art = SamsungTVAsyncArt(
+                host=self.host,
+                port=port,
+                token_file=self._token_path_str(),
+                timeout=8,
+                name=self.client_name,
+            )
+            try:
+                await asyncio.wait_for(art.start_listening(), timeout=8.0)
+                cur = await asyncio.wait_for(art.get_current(), timeout=8.0)
+                if isinstance(cur, dict):
+                    return {
+                        k: v for k, v in cur.items() if k not in {"event", "id", "request_id"}
+                    }
+                return {}
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("get_current_artwork failed on %s:%s: %s", self.host, port, exc)
+            finally:
+                try:
+                    await art.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        return {}
+
 
 def _make_mock_thumb_jpeg(label: str) -> bytes:
     seed = sum(ord(c) for c in label)
@@ -753,6 +879,17 @@ class MockFrameTransport(FrameTVTransport):
 
     async def get_state(self) -> TVPowerState:
         return self.state
+
+    async def get_current_artwork(self) -> dict[str, Any]:
+        if not self.current_content_id:
+            return {}
+        matte = self.matte_by_content_id.get(self.current_content_id, "none")
+        return {
+            "content_id": self.current_content_id,
+            "category_id": "MY-C0002",
+            "matte_id": matte,
+            "portrait_matte_id": matte,
+        }
 
     async def upload_image(self, jpeg_bytes: bytes, matte: str = "none") -> str:
         self.upload_counter += 1
@@ -873,6 +1010,29 @@ class MockFrameTransport(FrameTVTransport):
         await self.select_image(content_id, show=True)
         if matte_id:
             self.matte_by_content_id[content_id] = matte_id
+
+    async def list_existing_photos(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "content_id": cid,
+                "category_id": "MY-C0002" if cid.startswith("MY_F") else "SAM-0001",
+                "matte_id": self.matte_by_content_id.get(cid, "none"),
+                "portrait_matte_id": self.matte_by_content_id.get(cid, "none"),
+                "image_date": "2026:12:01 12:00:00",
+                "width": 3840,
+                "height": 2160,
+                "is_current": cid == self.current_content_id,
+            }
+            for cid in self.stored_images
+        ]
+
+    async def get_photo_thumbnails(self, content_ids: list[str]) -> dict[str, bytes]:
+        result: dict[str, bytes] = {}
+        for cid in content_ids:
+            raw = self.stored_images.get(cid)
+            if raw is not None:
+                result[cid] = raw if raw.startswith(b"\xff\xd8") else _make_mock_thumb_jpeg(cid)
+        return result
 
 
 def _ssdp_scan_sync(timeout: float = 2.5) -> list[dict[str, str]]:

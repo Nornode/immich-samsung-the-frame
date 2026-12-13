@@ -18,7 +18,8 @@ from sqlalchemy.orm import selectinload
 from .. import __version__
 from ..config import Settings
 from ..database import get_setting_map
-from ..models import CurationSource, FrameTV
+from ..immich.connections import get_sources_by_tv, get_sources_for_tv
+from ..models import CurationSource, FrameTV, ImmichConnection
 from ..tv.manager import FrameTVManager
 
 logger = logging.getLogger(__name__)
@@ -32,11 +33,32 @@ def slugify_tv_name(name: str) -> str:
     return _SLUG_RE.sub("_", name.strip().lower()).strip("_") or "frame_tv"
 
 
+def _source_display_labels(
+    sources: list[CurationSource],
+    connection_names: dict[str, str] | None = None,
+) -> list[tuple[str, CurationSource]]:
+    """Return (label, source) pairs; disambiguate duplicate source names using account name."""
+    counts: dict[str, int] = {}
+    for s in sources:
+        counts[s.name] = counts.get(s.name, 0) + 1
+    names = connection_names or {}
+    pairs: list[tuple[str, CurationSource]] = []
+    for s in sources:
+        if counts[s.name] > 1:
+            conn_name = names.get(s.immich_connection_id or "")
+            label = f"{s.name} ({conn_name})" if conn_name else s.name
+        else:
+            label = s.name
+        pairs.append((label, s))
+    return pairs
+
+
 def build_discovery_payloads(
     tv: FrameTV,
     sources: list[CurationSource],
     base_topic: str = "frame_the_immich",
     discovery_prefix: str = "homeassistant",
+    connection_names: dict[str, str] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Generate Home Assistant MQTT Auto-Discovery topics and JSON configs for a TV."""
     prefix = discovery_prefix.strip("/") or "homeassistant"
@@ -63,7 +85,9 @@ def build_discovery_payloads(
             "device": device,
         }
 
-    source_options = [ALL_SOURCES_OPTION] + [s.name for s in sources]
+    source_options = [ALL_SOURCES_OPTION] + [
+        label for label, _ in _source_display_labels(sources, connection_names)
+    ]
 
     entries: list[tuple[str, str, dict[str, Any]]] = [
         (
@@ -346,7 +370,7 @@ class HomeAssistantService:
                 async with self.session_factory() as session:
                     res = await session.execute(
                         select(FrameTV)
-                        .options(selectinload(FrameTV.sources))
+                        .options(selectinload(FrameTV.allowed_connection_links))
                         .where(FrameTV.id == tv_id)
                     )
                     tv = res.scalar_one_or_none()
@@ -354,9 +378,16 @@ class HomeAssistantService:
                         if clean_payload == ALL_SOURCES_OPTION or not clean_payload:
                             tv.active_source_override_id = None
                         else:
+                            eligible = await get_sources_for_tv(session, tv)
+                            conn_names = await self._load_connection_names(session)
+                            labeled = _source_display_labels(eligible, conn_names)
                             matched = next(
-                                (s for s in tv.sources if s.name == clean_payload), None
+                                (s for label, s in labeled if label == clean_payload), None
                             )
+                            if matched is None:
+                                matched = next(
+                                    (s for s in eligible if s.name == clean_payload), None
+                                )
                             if matched is not None:
                                 tv.active_source_override_id = matched.id
                         await session.commit()
@@ -376,18 +407,29 @@ class HomeAssistantService:
             if tv is not None:
                 await self.scheduler.sync_tv_job(tv)
 
-    async def _load_tv_full(self, tv_id: str) -> FrameTV | None:
+    async def _load_connection_names(self, session: AsyncSession) -> dict[str, str]:
+        res = await session.execute(select(ImmichConnection.id, ImmichConnection.name))
+        return {row[0]: row[1] for row in res.all()}
+
+    async def _load_tv_full(
+        self, tv_id: str
+    ) -> tuple[FrameTV | None, list[CurationSource], dict[str, str]]:
         async with self.session_factory() as session:
             res = await session.execute(
                 select(FrameTV)
                 .options(
-                    selectinload(FrameTV.sources),
                     selectinload(FrameTV.uploads),
                     selectinload(FrameTV.snapshots),
+                    selectinload(FrameTV.allowed_connection_links),
                 )
                 .where(FrameTV.id == tv_id)
             )
-            return res.scalar_one_or_none()
+            tv = res.scalar_one_or_none()
+            if tv is None:
+                return None, [], {}
+            sources = await get_sources_for_tv(session, tv)
+            conn_names = await self._load_connection_names(session)
+            return tv, sources, conn_names
 
     async def _publish_all_mqtt(
         self, client: aiomqtt.Client, base_topic: str, discovery_prefix: str
@@ -396,37 +438,49 @@ class HomeAssistantService:
             res = await session.execute(
                 select(FrameTV)
                 .options(
-                    selectinload(FrameTV.sources),
                     selectinload(FrameTV.uploads),
                     selectinload(FrameTV.snapshots),
+                    selectinload(FrameTV.allowed_connection_links),
                 )
                 .order_by(FrameTV.created_at)
             )
             tvs = list(res.scalars().all())
+            sources_by_tv = await get_sources_by_tv(session, tvs)
+            conn_names = await self._load_connection_names(session)
 
         total = 0
         for tv in tvs:
-            configs = build_discovery_payloads(tv, list(tv.sources), base_topic, discovery_prefix)
+            tv_sources = sources_by_tv[tv.id]
+            configs = build_discovery_payloads(
+                tv, tv_sources, base_topic, discovery_prefix, conn_names
+            )
             for topic, cfg_payload in configs:
                 await client.publish(topic, json.dumps(cfg_payload), qos=1, retain=True)
             total += len(configs)
-            await self._publish_tv_state_mqtt(client, tv, base_topic)
+            await self._publish_tv_state_mqtt(client, tv, base_topic, tv_sources, conn_names)
 
         self.discovered_entities_count = total
         self.mqtt_last_sync_at = datetime.now(UTC)
 
     async def _publish_tv_state_mqtt(
-        self, client: aiomqtt.Client, tv: FrameTV, base_topic: str
+        self,
+        client: aiomqtt.Client,
+        tv: FrameTV,
+        base_topic: str,
+        sources: list[CurationSource] | None = None,
+        connection_names: dict[str, str] | None = None,
     ) -> None:
         tv_topic = f"{base_topic}/tv/{tv.id}"
         active_uploads = [u for u in tv.uploads if u.deleted_from_tv_at is None]
         latest = active_uploads[0] if active_uploads else (tv.uploads[0] if tv.uploads else None)
 
+        effective_sources = sources if sources is not None else list(tv.sources)
         source_label = ALL_SOURCES_OPTION
         if tv.active_source_override_id:
-            match = next((s for s in tv.sources if s.id == tv.active_source_override_id), None)
+            labeled = _source_display_labels(effective_sources, connection_names)
+            match = next((lbl for lbl, s in labeled if s.id == tv.active_source_override_id), None)
             if match is not None:
-                source_label = match.name
+                source_label = match
 
         artwork_title = (
             (latest.asset_summary or latest.content_id) if latest else "None uploaded yet"
@@ -438,6 +492,7 @@ class HomeAssistantService:
             "content_id": latest.content_id if latest else None,
             "layout_mode": latest.layout_mode if latest else None,
             "source_name": latest.source_name if latest else None,
+            "immich_connection_name": latest.immich_connection_name if latest else None,
             "asset_ids": latest.asset_ids if latest else [],
             "last_rotated_at": tv.last_rotated_at.isoformat() if tv.last_rotated_at else None,
             "active_source_override": source_label,
@@ -478,7 +533,7 @@ class HomeAssistantService:
 
     async def publish_tv_discovery_and_state(self, tv_id: str) -> None:
         """Publish discovery + state for a single TV to MQTT and HA REST (if configured)."""
-        tv = await self._load_tv_full(tv_id)
+        tv, tv_sources, conn_names = await self._load_tv_full(tv_id)
         if tv is None:
             return
 
@@ -494,13 +549,15 @@ class HomeAssistantService:
             )
             try:
                 configs = build_discovery_payloads(
-                    tv, list(tv.sources), base_topic, discovery_prefix
+                    tv, tv_sources, base_topic, discovery_prefix, conn_names
                 )
                 for topic, cfg_payload in configs:
                     await self._mqtt_client.publish(
                         topic, json.dumps(cfg_payload), qos=1, retain=True
                     )
-                await self._publish_tv_state_mqtt(self._mqtt_client, tv, base_topic)
+                await self._publish_tv_state_mqtt(
+                    self._mqtt_client, tv, base_topic, tv_sources, conn_names
+                )
                 self.mqtt_last_sync_at = datetime.now(UTC)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("MQTT publish failed for %s: %s", tv_id, exc)
@@ -621,6 +678,7 @@ class HomeAssistantService:
                 "current_artwork": latest.asset_summary if latest else None,
                 "layout_mode": latest.layout_mode if latest else None,
                 "source_name": latest.source_name if latest else None,
+                "immich_connection_name": latest.immich_connection_name if latest else None,
                 "preview_url": preview_url,
                 "last_rotated_at": tv.last_rotated_at.isoformat() if tv.last_rotated_at else None,
             },

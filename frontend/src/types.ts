@@ -17,6 +17,36 @@ export interface SettingsRead {
   api_key_masked: string;
   jpeg_quality: number;
   allow_mock_tv: boolean;
+  immich_connections_count?: number;
+}
+
+export interface ImmichConnection {
+  id: string;
+  name: string;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  user_name?: string | null;
+  user_email?: string | null;
+  server_version?: string | null;
+  is_default: boolean;
+  sources_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ImmichConnectionCreatePayload {
+  name: string;
+  base_url: string;
+  api_key: string;
+  is_default?: boolean;
+}
+
+export interface ImmichConnectionUpdatePayload {
+  name?: string;
+  base_url?: string;
+  api_key?: string;
+  is_default?: boolean;
 }
 
 export interface ImmichPermissionCheck {
@@ -62,27 +92,36 @@ export interface UploadLedgerRead {
   asset_summary?: string | null;
   uploaded_at: string;
   is_managed_upload?: boolean;
+  immich_connection_id?: string | null;
+  immich_connection_name?: string | null;
+  presentation?: Record<string, unknown> | null;
   deleted_from_tv_at?: string | null;
 }
 
 export interface TVFavoriteRead {
   id: string;
   tv_id: string;
+  immich_connection_id?: string | null;
+  immich_connection_name?: string | null;
   asset_id: string;
   asset_summary?: string | null;
   preview_url?: string | null;
+  presentation?: Record<string, unknown> | null;
   created_at: string;
 }
 
 export interface QueuedArtworkRead {
   id: string;
   tv_id: string;
+  immich_connection_id?: string | null;
+  immich_connection_name?: string | null;
   asset_ids: string[];
   layout_mode: string;
   source_id?: string | null;
   source_name?: string | null;
   preview_url?: string | null;
   asset_summary?: string | null;
+  presentation?: Record<string, unknown> | null;
   queued_at: string;
 }
 
@@ -107,6 +146,8 @@ export interface FrameTV {
   matte_size_pct: number;
   portrait_pairing_enabled: boolean;
   active_source_override_id?: string | null;
+  restrict_connections?: boolean;
+  allowed_connection_ids?: string[];
   last_rotated_at?: string | null;
   last_status: string;
   last_error?: string | null;
@@ -136,6 +177,8 @@ export interface FrameTVPayload {
   matte_color: string;
   matte_size_pct: number;
   portrait_pairing_enabled: boolean;
+  restrict_connections?: boolean;
+  allowed_connection_ids?: string[];
 }
 
 export interface DiscoveredTV {
@@ -186,6 +229,7 @@ export interface CurationSourceConfig {
   require_immich_favorite?: boolean;
   snapshot_id?: string | null;
   tv_photo_category?: "my_photos" | "all";
+  tv_photo_ids?: string[];
   grayscale: boolean;
   grain_intensity: number;
   contrast: number;
@@ -196,7 +240,11 @@ export interface CurationSourceConfig {
 
 export interface CurationSource {
   id: string;
-  tv_id: string;
+  tv_id?: string | null;
+  immich_connection_id?: string | null;
+  immich_connection_name?: string | null;
+  target_all_tvs?: boolean;
+  target_tv_ids?: string[];
   name: string;
   source_type: SourceType;
   weight: number;
@@ -212,9 +260,14 @@ export interface CurationSourcePayload {
   weight: number;
   enabled: boolean;
   config: CurationSourceConfig;
+  immich_connection_id?: string | null;
+  target_all_tvs?: boolean;
+  target_tv_ids?: string[];
 }
 
 export interface PreviewComposeResult {
+  immich_connection_id?: string | null;
+  immich_connection_name?: string | null;
   layout_mode: string;
   preview_data_url: string;
   source_id?: string | null;
@@ -224,6 +277,7 @@ export interface PreviewComposeResult {
   width: number;
   height: number;
   fit_fallback: boolean;
+  presentation?: Record<string, unknown> | null;
 }
 
 export interface TVPhotoEntry {

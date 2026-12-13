@@ -1,19 +1,42 @@
+import type { ReactNode } from "react";
 import { ImageIcon } from "lucide-react";
 
 interface FrameMockupProps {
   imageUrl?: string | null;
   alt?: string;
-  caption?: string | null;
+  caption?: ReactNode;
+  captionTitle?: string | null;
   layoutMode?: string | null;
+  matteMode?: string | null;
+  samsungMatteId?: string | null;
   bezelTone?: "walnut" | "charcoal";
   emptyMessage?: string;
+}
+
+function getLayoutBadgeLabel(
+  layoutMode?: string | null,
+  matteMode?: string | null,
+  samsungMatteId?: string | null,
+): string | null {
+  if (!layoutMode) return null;
+  if (layoutMode === "diptych") return "Portrait Diptych";
+  if (layoutMode === "matted_fit") return "Gallery Fit";
+  if (layoutMode === "tv_photo") return "TV Photo";
+  if (matteMode === "samsung" && samsungMatteId && samsungMatteId !== "none") {
+    return "Samsung Matte";
+  }
+  if (matteMode === "rendered") return "Gallery Matte";
+  return "16:9";
 }
 
 export function FrameMockup({
   imageUrl,
   alt = "Samsung The Frame preview",
   caption,
+  captionTitle,
   layoutMode,
+  matteMode,
+  samsungMatteId,
   bezelTone = "walnut",
   emptyMessage = "No artwork uploaded yet",
 }: FrameMockupProps) {
@@ -21,6 +44,8 @@ export function FrameMockup({
     bezelTone === "walnut"
       ? "bg-gradient-to-br from-[#6f4e37] via-[#5a3d29] to-[#432c1d] ring-1 ring-[#8a6548]/60"
       : "bg-gradient-to-br from-zinc-800 via-zinc-900 to-black ring-1 ring-zinc-700";
+
+  const badgeLabel = getLayoutBadgeLabel(layoutMode, matteMode, samsungMatteId);
 
   return (
     <div className="w-full min-w-0">
@@ -30,7 +55,7 @@ export function FrameMockup({
             <img
               src={imageUrl}
               alt={alt}
-              className="h-full w-full object-cover"
+              className="h-full w-full object-contain"
               loading="lazy"
             />
           ) : (
@@ -40,13 +65,9 @@ export function FrameMockup({
             </div>
           )}
 
-          {layoutMode && imageUrl && (
+          {badgeLabel && imageUrl && (
             <span className="absolute right-2 top-2 rounded-full bg-zinc-950/75 px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wider text-stone-100 backdrop-blur-sm">
-              {layoutMode === "diptych"
-                ? "Portrait Diptych"
-                : layoutMode === "matted_fit"
-                  ? "Gallery Fit"
-                  : "16:9"}
+              {badgeLabel}
             </span>
           )}
         </div>
@@ -54,7 +75,7 @@ export function FrameMockup({
       {caption && (
         <p
           className="mt-2 truncate text-xs text-[var(--md-sys-color-on-surface-variant)]"
-          title={caption}
+          title={typeof caption === "string" ? caption : captionTitle ?? undefined}
         >
           {caption}
         </p>

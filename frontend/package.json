@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --test src/hooks/useLivePreview.test.ts src/utils/immichLinks.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",

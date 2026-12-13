@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -12,7 +13,8 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..immich.client import ImmichClient
+from ..immich.client import ImmichClient, ImmichClientError
+from ..immich.connections import ImmichClientPool
 from ..models import AssetHistory, CurationSource, TVFavoriteAsset, TVSnapshot
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,8 @@ class SelectionBatch:
     source_config: dict[str, Any] = field(default_factory=dict)
     kind: str = "immich"  # "immich" | "tv_photo"
     tv_photo: dict[str, Any] | None = None
+    presentation: dict[str, Any] | None = None
+    immich_connection_id: str | None = None
 
 
 def is_screenshot_asset(asset: dict[str, Any]) -> bool:
@@ -135,36 +139,75 @@ def _on_this_day_window(year: int, today: date, window_days: int) -> tuple[date,
 class CurationSelector:
     """Selects eligible single landscape, paired portrait, or TV snapshot assets for a Frame TV."""
 
-    def __init__(self, immich: ImmichClient | None, rng: random.Random | None = None) -> None:
+    def __init__(
+        self,
+        immich: ImmichClient | None,
+        rng: random.Random | None = None,
+        tv_photo_fetcher: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+        pool: ImmichClientPool | None = None,
+    ) -> None:
         self.immich = immich
+        self._pool = pool
         self.rng = rng or random.Random()
+        self._tv_photo_fetcher = tv_photo_fetcher
 
     def _require_immich(self) -> ImmichClient:
         if self.immich is None:
             raise RuntimeError("Immich client is required for Immich curation sources")
         return self.immich
 
+    def _effective_connection_id(self, connection_id: str | None) -> str | None:
+        return self._pool.effective_id(connection_id) if self._pool else connection_id
+
+    async def _use_connection(self, connection_id: str | None) -> None:
+        """Point self.immich at the Immich account that owns the next source/asset."""
+        if self._pool is not None:
+            self.immich = await self._pool.client_for(connection_id)
+
     async def _fetch_favorites_of_favorites(
         self,
         session: AsyncSession,
         tv_id: str | None,
         config: dict[str, Any],
+        allowed_connection_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not tv_id:
             return []
         res = await session.execute(
-            select(TVFavoriteAsset.asset_id).where(TVFavoriteAsset.tv_id == tv_id)
+            select(TVFavoriteAsset).where(TVFavoriteAsset.tv_id == tv_id)
         )
-        asset_ids = [str(row[0]) for row in res.all() if row[0]]
+        fav_rows = list(res.scalars().all())
+        if allowed_connection_ids is not None:
+            # TV is locked to specific Immich accounts: never touch other accounts' photos.
+            fav_rows = [
+                row
+                for row in fav_rows
+                if self._effective_connection_id(row.immich_connection_id)
+                in allowed_connection_ids
+            ]
+        pres_by_asset = {
+            str(row.asset_id): row.presentation
+            for row in fav_rows
+            if row.asset_id and row.presentation
+        }
+        fav_conn_by_asset = {
+            str(row.asset_id): self._effective_connection_id(row.immich_connection_id)
+            for row in fav_rows
+            if row.asset_id
+        }
+        asset_ids = list(fav_conn_by_asset)
         if not asset_ids:
             return []
 
-        immich = self._require_immich()
         sem = asyncio.Semaphore(6)
 
         async def _load_one(aid: str) -> dict[str, Any] | None:
             async with sem:
                 try:
+                    if self._pool is not None:
+                        immich = await self._pool.client_for(fav_conn_by_asset[aid])
+                    else:
+                        immich = self._require_immich()
                     return await immich.get_asset_details(aid)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Failed loading TV favorite asset %s: %s", aid, exc)
@@ -185,10 +228,14 @@ class CurationSelector:
                 continue
             if exclude_screenshots and is_screenshot_asset(asset):
                 continue
-            deduped[str(asset["id"])] = asset
+            aid = str(asset["id"])
+            if aid in pres_by_asset:
+                asset["_tv_favorite_presentation"] = pres_by_asset[aid]
+            asset["_immich_connection_id"] = fav_conn_by_asset.get(aid)
+            deduped[aid] = asset
         return list(deduped.values())
 
-    async def _select_tv_photo_from_snapshot(
+    async def _select_tv_photo(
         self,
         session: AsyncSession,
         source_tv_id: str | None,
@@ -199,11 +246,15 @@ class CurationSelector:
             return None
         snapshot_id = config.get("snapshot_id")
         snap: TVSnapshot | None = None
+        raw_photos: list[dict[str, Any]] = []
+
         if snapshot_id:
             snap = await session.get(TVSnapshot, str(snapshot_id))
-            if snap is not None and snap.tv_id != source_tv_id:
-                snap = None
-        if snap is None:
+            if snap is not None and snap.tv_id == source_tv_id:
+                raw_photos = list(snap.photos)
+        elif self._tv_photo_fetcher is not None:
+            raw_photos = await self._tv_photo_fetcher()
+        else:
             res = await session.execute(
                 select(TVSnapshot)
                 .where(TVSnapshot.tv_id == source_tv_id)
@@ -211,12 +262,18 @@ class CurationSelector:
                 .limit(1)
             )
             snap = res.scalar_one_or_none()
-        if snap is None:
+            if snap is not None:
+                raw_photos = list(snap.photos)
+
+        if not raw_photos:
             return None
 
         category_filter = str(config.get("tv_photo_category") or "my_photos")
+        selected_ids = {
+            str(cid).strip() for cid in (config.get("tv_photo_ids") or []) if str(cid).strip()
+        }
         candidates: list[dict[str, Any]] = []
-        for photo in snap.photos:
+        for photo in raw_photos:
             cid = str(photo.get("content_id") or "").strip()
             if not cid or photo.get("is_app_upload"):
                 continue
@@ -224,6 +281,8 @@ class CurationSelector:
                 cat = str(photo.get("category_id") or "")
                 if cat != "MY-C0002" and not cid.startswith("MY_F"):
                     continue
+            if selected_ids and cid not in selected_ids:
+                continue
             candidates.append(
                 {
                     "id": f"tv_photo:{cid}",
@@ -235,8 +294,8 @@ class CurationSelector:
                     "width": photo.get("width"),
                     "height": photo.get("height"),
                     "thumb_filename": photo.get("thumb_filename"),
-                    "snapshot_id": snap.id,
-                    "snapshot_name": snap.name,
+                    "snapshot_id": snap.id if snap is not None else None,
+                    "snapshot_name": snap.name if snap is not None else None,
                 }
             )
         if not candidates:
@@ -463,31 +522,40 @@ class CurationSelector:
         portrait_pairing_enabled: bool = True,
         ad_hoc_source: tuple[str, str, dict[str, Any]] | None = None,
         source_tv_id: str | None = None,
+        ad_hoc_connection_id: str | None = None,
+        allowed_connection_ids: set[str] | None = None,
     ) -> SelectionBatch:
-        """Select next landscape, portrait-pair, or TV snapshot artwork from configured sources."""
+        """Select next landscape, portrait-pair, or TV snapshot artwork from configured sources.
+
+        ``allowed_connection_ids`` (None = unrestricted) limits TV-starred favorites to the
+        Immich accounts a locked TV may show.
+        """
         effective_tv_id = source_tv_id or tv_id
         if ad_hoc_source is not None:
             src_type, src_name, src_cfg = ad_hoc_source
-            source_attempts: list[tuple[str | None, str, str, dict[str, Any]]] = [
-                (None, src_name, src_type, src_cfg)
+            source_attempts: list[tuple[str | None, str, str, dict[str, Any], str | None]] = [
+                (None, src_name, src_type, src_cfg, ad_hoc_connection_id)
             ]
         else:
             enabled_sources = [s for s in sources if s.enabled]
             if not enabled_sources:
                 raise NoEligibleAssetsError("No enabled curation sources configured for this TV")
             ordered = _weighted_source_order(enabled_sources, self.rng)
-            source_attempts = [(s.id, s.name, s.source_type, s.config) for s in ordered]
+            source_attempts = [
+                (s.id, s.name, s.source_type, s.config, s.immich_connection_id) for s in ordered
+            ]
 
-        for source_id, source_name, src_type, src_cfg in source_attempts:
+        last_error: ImmichClientError | None = None
+        for source_id, source_name, src_type, src_cfg, src_conn_id in source_attempts:
             if src_type == "tv_photos":
-                chosen_tv_photo = await self._select_tv_photo_from_snapshot(
+                chosen_tv_photo = await self._select_tv_photo(
                     session=session,
                     source_tv_id=effective_tv_id,
                     history_tv_id=tv_id,
                     config=src_cfg,
                 )
                 if chosen_tv_photo is None:
-                    logger.info("Source '%s' (tv_photos) returned 0 snapshot photos", source_name)
+                    logger.info("Source '%s' (tv_photos) returned 0 TV photos", source_name)
                     continue
                 return SelectionBatch(
                     mode="tv_photo",
@@ -500,61 +568,124 @@ class CurationSelector:
                     tv_photo=chosen_tv_photo,
                 )
 
-            if src_type == "favorites_of_favorites":
-                candidates = await self._fetch_favorites_of_favorites(
-                    session=session,
-                    tv_id=effective_tv_id,
-                    config=src_cfg,
-                )
-            else:
-                candidates = await self.fetch_candidates_for_source(src_type, src_cfg)
+            try:
+                if src_type == "favorites_of_favorites":
+                    candidates = await self._fetch_favorites_of_favorites(
+                        session=session,
+                        tv_id=effective_tv_id,
+                        config=src_cfg,
+                        allowed_connection_ids=allowed_connection_ids,
+                    )
+                else:
+                    await self._use_connection(src_conn_id)
+                    candidates = await self.fetch_candidates_for_source(src_type, src_cfg)
+            except ImmichClientError as exc:
+                if len(source_attempts) == 1:
+                    raise
+                logger.warning("Source '%s' failed (%s); trying next source", source_name, exc)
+                last_error = exc
+                continue
 
             if not candidates:
                 logger.info("Source '%s' (%s) returned 0 image candidates", source_name, src_type)
                 continue
 
             prioritized = await self._prioritize_unseen(session, tv_id, candidates)
-            primary = await self._ensure_details(prioritized[0])
-            orientation = get_asset_orientation(primary)
-
-            if orientation == "portrait":
-                if portrait_pairing_enabled:
-                    # Enrich up to 12 remaining candidates if orientation isn't already known
-                    enriched_pool: list[dict[str, Any]] = []
-                    for cand in prioritized[1:13]:
-                        enriched_pool.append(await self._ensure_details(cand))
-                    companion = self._pick_companion_portrait(primary, enriched_pool)
-                    if companion is not None:
-                        faces_left = await self.immich.get_asset_faces(str(primary["id"]))
-                        faces_right = await self.immich.get_asset_faces(str(companion["id"]))
-                        return SelectionBatch(
-                            mode="diptych",
-                            source_id=source_id,
-                            source_name=source_name,
-                            assets=[primary, companion],
-                            faces_per_asset=[faces_left, faces_right],
-                            source_config=src_cfg,
-                        )
-
-                faces = await self.immich.get_asset_faces(str(primary["id"]))
-                return SelectionBatch(
-                    mode="matted_fit",
-                    source_id=source_id,
-                    source_name=source_name,
-                    assets=[primary],
-                    faces_per_asset=[faces],
-                    source_config=src_cfg,
+            batch_conn_id = prioritized[0].get("_immich_connection_id") or (
+                self._effective_connection_id(src_conn_id)
+            )
+            try:
+                await self._use_connection(batch_conn_id)
+                batch = await self._build_batch(
+                    prioritized,
+                    batch_conn_id,
+                    source_id,
+                    source_name,
+                    src_cfg,
+                    portrait_pairing_enabled,
                 )
+            except ImmichClientError as exc:
+                if len(source_attempts) == 1:
+                    raise
+                logger.warning("Source '%s' failed (%s); trying next source", source_name, exc)
+                last_error = exc
+                continue
+            return batch
 
-            # Landscape or unknown orientation -> compose as landscape
+        if last_error is not None:
+            raise last_error
+        raise NoEligibleAssetsError("All enabled curation sources returned zero eligible photos")
+
+    async def _build_batch(
+        self,
+        prioritized: list[dict[str, Any]],
+        batch_conn_id: str | None,
+        source_id: str | None,
+        source_name: str,
+        src_cfg: dict[str, Any],
+        portrait_pairing_enabled: bool,
+    ) -> SelectionBatch:
+        saved_presentation = prioritized[0].pop("_tv_favorite_presentation", None)
+        prioritized[0].pop("_immich_connection_id", None)
+        primary = await self._ensure_details(prioritized[0])
+        if not isinstance(saved_presentation, dict):
+            saved_presentation = None
+        orientation = get_asset_orientation(primary)
+
+        if orientation == "portrait":
+            eff_pairing = (
+                bool(saved_presentation["portrait_pairing_enabled"])
+                if saved_presentation and "portrait_pairing_enabled" in saved_presentation
+                else portrait_pairing_enabled
+            )
+            if eff_pairing:
+                # Only pair photos from the same Immich account as the primary photo.
+                same_account = [
+                    c
+                    for c in prioritized[1:]
+                    if (c.get("_immich_connection_id") or batch_conn_id) == batch_conn_id
+                ]
+                enriched_pool: list[dict[str, Any]] = []
+                for cand in same_account[:12]:
+                    enriched_pool.append(await self._ensure_details(cand))
+                companion = self._pick_companion_portrait(primary, enriched_pool)
+                if companion is not None:
+                    companion.pop("_tv_favorite_presentation", None)
+                    companion.pop("_immich_connection_id", None)
+                    faces_left = await self.immich.get_asset_faces(str(primary["id"]))
+                    faces_right = await self.immich.get_asset_faces(str(companion["id"]))
+                    return SelectionBatch(
+                        mode="diptych",
+                        source_id=source_id,
+                        source_name=source_name,
+                        assets=[primary, companion],
+                        faces_per_asset=[faces_left, faces_right],
+                        source_config=src_cfg,
+                        presentation=saved_presentation,
+                        immich_connection_id=batch_conn_id,
+                    )
+
             faces = await self.immich.get_asset_faces(str(primary["id"]))
             return SelectionBatch(
-                mode="landscape",
+                mode="matted_fit",
                 source_id=source_id,
                 source_name=source_name,
                 assets=[primary],
                 faces_per_asset=[faces],
                 source_config=src_cfg,
+                presentation=saved_presentation,
+                immich_connection_id=batch_conn_id,
             )
 
-        raise NoEligibleAssetsError("All enabled curation sources returned zero eligible photos")
+        # Landscape or unknown orientation -> compose as landscape
+        faces = await self.immich.get_asset_faces(str(primary["id"]))
+        return SelectionBatch(
+            mode="landscape",
+            source_id=source_id,
+            source_name=source_name,
+            assets=[primary],
+            faces_per_asset=[faces],
+            source_config=src_cfg,
+            presentation=saved_presentation,
+            immich_connection_id=batch_conn_id,
+        )

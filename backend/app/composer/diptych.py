@@ -112,9 +112,9 @@ def compose_diptych(
     """Render two portrait photos side-by-side inside a matted 4K gallery frame."""
     cw, ch = canvas_size
     matte_rgb = parse_hex_rgb(matte_color)
-    clamped_pct = max(2.5, min(14.0, float(matte_size_pct or 6.0)))
+    clamped_pct = max(2.5, min(14.5, float(matte_size_pct or 6.0)))
     outer_margin = int(round(ch * (clamped_pct / 100.0)))
-    gutter = max(36, int(round(outer_margin * 0.55)))
+    gutter = outer_margin
 
     opening_w = (cw - 2 * outer_margin - gutter) // 2
     opening_h = ch - 2 * outer_margin

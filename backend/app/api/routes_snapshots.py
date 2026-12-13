@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -207,6 +208,62 @@ async def restore_baseline_snapshot(
         warnings=outcome.warnings,
         cleaned_content_ids=outcome.cleaned_content_ids,
         paused_rotation=outcome.paused_rotation,
+    )
+
+
+@router.get("/tvs/{tv_id}/tv-photos", response_model=list[TVPhotoEntry])
+async def list_live_tv_photos(
+    tv_id: str,
+    request: Request,
+    refresh: bool = False,
+) -> list[TVPhotoEntry]:
+    """List photos currently stored on the TV without persisting anything in the container."""
+    try:
+        photos = await request.app.state.tv_manager.list_tv_photos(tv_id, refresh=refresh)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FrameTVTransportError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return [
+        TVPhotoEntry(
+            content_id=str(p.get("content_id", "")),
+            category_id=p.get("category_id"),
+            matte_id=p.get("matte_id"),
+            portrait_matte_id=p.get("portrait_matte_id"),
+            image_date=p.get("image_date"),
+            width=p.get("width"),
+            height=p.get("height"),
+            is_app_upload=bool(p.get("is_app_upload", False)),
+            is_current=bool(p.get("is_current", False)),
+            thumbnail_url=(
+                f"/api/tvs/{tv_id}/tv-photos/{quote(str(p.get('content_id', '')), safe='')}"
+                "/thumbnail"
+            ),
+        )
+        for p in photos
+        if p.get("content_id")
+    ]
+
+
+@router.get("/tvs/{tv_id}/tv-photos/{content_id}/thumbnail")
+async def get_live_tv_photo_thumbnail(
+    tv_id: str,
+    content_id: str,
+    request: Request,
+) -> Response:
+    """Proxy a TV photo thumbnail directly from the TV in memory."""
+    try:
+        raw_bytes = await request.app.state.tv_manager.get_tv_photo_thumbnail(tv_id, content_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FrameTVTransportError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if not raw_bytes:
+        raise HTTPException(status_code=404, detail="TV photo thumbnail not available")
+    return Response(
+        content=raw_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
     )
 
 

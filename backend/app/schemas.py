@@ -100,6 +100,7 @@ class SettingsRead(BaseModel):
     api_key_masked: str = ""
     jpeg_quality: int = 92
     allow_mock_tv: bool = False
+    immich_connections_count: int = 0
 
 
 class SettingsUpdate(BaseModel):
@@ -116,6 +117,46 @@ class SettingsUpdate(BaseModel):
 class ImmichTestRequest(BaseModel):
     immich_url: str | None = None
     immich_api_key: str | None = None
+    connection_id: str | None = None
+
+
+class ImmichConnectionCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=1, max_length=512)
+    api_key: str = Field(min_length=1)
+    is_default: bool = False
+
+    @field_validator("base_url")
+    @classmethod
+    def check_url(cls, v: str) -> str:
+        return _validate_http_url(v) or v
+
+
+class ImmichConnectionUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    base_url: str | None = Field(default=None, min_length=1, max_length=512)
+    api_key: str | None = None
+    is_default: bool | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def check_url(cls, v: str | None) -> str | None:
+        return _validate_http_url(v)
+
+
+class ImmichConnectionRead(BaseModel):
+    id: str
+    name: str
+    base_url: str
+    has_api_key: bool = True
+    api_key_masked: str = "••••••••"
+    user_name: str | None = None
+    user_email: str | None = None
+    server_version: str | None = None
+    is_default: bool = False
+    sources_count: int = 0
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
 
 class ImmichPermissionCheck(BaseModel):
@@ -166,6 +207,7 @@ class CurationSourceConfig(BaseModel):
     require_immich_favorite: bool = False
     snapshot_id: str | None = None
     tv_photo_category: Literal["my_photos", "all"] = "my_photos"
+    tv_photo_ids: list[str] = Field(default_factory=list)
     # Simple per-source photographic edits
     grayscale: bool = False
     grain_intensity: int = Field(default=0, ge=0, le=100)
@@ -181,6 +223,10 @@ class CurationSourceCreate(BaseModel):
     weight: int = Field(default=1, ge=1, le=20)
     enabled: bool = True
     config: CurationSourceConfig = Field(default_factory=CurationSourceConfig)
+    immich_connection_id: str | None = None
+    # Immich sources only: show on every allowed TV, or only on target_tv_ids.
+    target_all_tvs: bool = False
+    target_tv_ids: list[str] = Field(default_factory=list)
 
 
 class CurationSourceUpdate(BaseModel):
@@ -189,11 +235,18 @@ class CurationSourceUpdate(BaseModel):
     weight: int | None = Field(default=None, ge=1, le=20)
     enabled: bool | None = None
     config: CurationSourceConfig | None = None
+    immich_connection_id: str | None = None
+    target_all_tvs: bool | None = None
+    target_tv_ids: list[str] | None = None
 
 
 class CurationSourceRead(BaseModel):
     id: str
-    tv_id: str
+    tv_id: str | None = None
+    immich_connection_id: str | None = None
+    immich_connection_name: str | None = None
+    target_all_tvs: bool = False
+    target_tv_ids: list[str] = Field(default_factory=list)
     name: str
     source_type: SourceType
     weight: int
@@ -221,6 +274,8 @@ class FrameTVCreate(BaseModel):
     matte_color: str = "#F4F1EA"
     matte_size_pct: float = Field(default=6.0, ge=0.0, le=18.0)
     portrait_pairing_enabled: bool = True
+    restrict_connections: bool = False
+    allowed_connection_ids: list[str] = Field(default_factory=list)
 
     @field_validator("ip_address")
     @classmethod
@@ -256,6 +311,8 @@ class FrameTVUpdate(BaseModel):
     matte_color: str | None = None
     matte_size_pct: float | None = Field(default=None, ge=0.0, le=18.0)
     portrait_pairing_enabled: bool | None = None
+    restrict_connections: bool | None = None
+    allowed_connection_ids: list[str] | None = None
 
     @field_validator("ip_address")
     @classmethod
@@ -285,22 +342,29 @@ class UploadLedgerRead(BaseModel):
     asset_summary: str | None = None
     uploaded_at: UtcDatetime
     is_managed_upload: bool = True
+    immich_connection_id: str | None = None
+    immich_connection_name: str | None = None
+    presentation: dict[str, Any] | None = None
     deleted_from_tv_at: UtcDatetime | None = None
 
 
 class QueuedArtworkRead(BaseModel):
     id: str
     tv_id: str
+    immich_connection_id: str | None = None
+    immich_connection_name: str | None = None
     asset_ids: list[str]
     layout_mode: str
     source_id: str | None = None
     source_name: str | None = None
     preview_url: str | None = None
     asset_summary: str | None = None
+    presentation: dict[str, Any] | None = None
     queued_at: UtcDatetime
 
 
 class QueueNextRequest(BaseModel):
+    immich_connection_id: str | None = None
     asset_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]] | None = Field(
         default=None, max_length=4
     )
@@ -331,6 +395,8 @@ class FrameTVRead(BaseModel):
     matte_size_pct: float
     portrait_pairing_enabled: bool
     active_source_override_id: str | None = None
+    restrict_connections: bool = False
+    allowed_connection_ids: list[str] = Field(default_factory=list)
     last_rotated_at: UtcDatetime | None = None
     last_status: str
     last_error: str | None = None
@@ -391,11 +457,14 @@ class ArtModeToggleRequest(BaseModel):
 
 
 class PreviewComposeRequest(BaseModel):
+    immich_connection_id: str | None = None
     tv_id: str | None = None
     source_id: str | None = None
     source_type: SourceType | None = None
     config: CurationSourceConfig | None = None
+    asset_ids: list[str] | None = None
     landscape_matte_mode: LandscapeMatteMode = "none"
+    samsung_matte_id: str | None = None
     matte_color: str = "#F4F1EA"
     matte_size_pct: float = Field(default=6.0, ge=0.0, le=18.0)
     portrait_pairing_enabled: bool = True
@@ -407,6 +476,8 @@ class PreviewComposeRequest(BaseModel):
 
 
 class PreviewComposeResult(BaseModel):
+    immich_connection_id: str | None = None
+    immich_connection_name: str | None = None
     layout_mode: str
     preview_data_url: str
     source_id: str | None = None
@@ -416,6 +487,7 @@ class PreviewComposeResult(BaseModel):
     width: int = 3840
     height: int = 2160
     fit_fallback: bool = False
+    presentation: dict[str, Any] | None = None
 
 
 class SourceOverrideRequest(BaseModel):
@@ -481,19 +553,24 @@ class DisplayTVPhotoRequest(BaseModel):
 
 
 class TVFavoriteCreate(BaseModel):
+    immich_connection_id: str | None = None
     asset_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]] = Field(
         min_length=1, max_length=10
     )
     asset_summary: str | None = Field(default=None, max_length=500)
     preview_filename: str | None = Field(default=None, max_length=255)
+    presentation: dict[str, Any] | None = None
 
 
 class TVFavoriteRead(BaseModel):
     id: str
     tv_id: str
+    immich_connection_id: str | None = None
+    immich_connection_name: str | None = None
     asset_id: str
     asset_summary: str | None = None
     preview_url: str | None = None
+    presentation: dict[str, Any] | None = None
     created_at: UtcDatetime
 
 

@@ -581,7 +581,7 @@ async def test_tv_photos_snapshot_curation_never_deleted_by_cleanup(tmp_path: Pa
             )
             assert prev_res.status_code == 200
             assert prev_res.json()["layout_mode"] == "tv_photo"
-            assert prev_res.json()["preview_data_url"].startswith("data:image/jpeg;base64,")
+            assert prev_res.json()["preview_data_url"].startswith("data:image/webp;base64,")
 
             # Rotate displays existing TV photo and records non-managed ledger row
             rot1 = await client.post(f"/api/tvs/{tv_id}/rotate", json={"force_wake": False})
@@ -632,3 +632,91 @@ async def test_list_tv_sources_supports_all_source_types(tmp_path: Path) -> None
             assert list_res.status_code == 200
             returned_types = [item["source_type"] for item in list_res.json()]
             assert returned_types == expected_types
+
+
+@pytest.mark.asyncio
+async def test_live_tv_photos_listing_thumbnails_and_subset_curation(tmp_path: Path) -> None:
+    """Existing TV Photos loads directly from TV without storing images in the container."""
+    cfg = Settings(data_dir=tmp_path, allow_mock_tv=True)
+    app = create_app(settings=cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            tv_res = await client.post(
+                "/api/tvs",
+                json={
+                    "name": "Gallery Frame",
+                    "ip_address": "192.168.1.57",
+                    "transport_type": "mock",
+                },
+            )
+            assert tv_res.status_code == 201
+            tv_id = tv_res.json()["id"]
+            mock_tv = MockFrameTransport(
+                initial_state=TVPowerState.ART_MODE,
+                preexisting_ids=["MY_F0001", "MY_F0002", "SAM_0001"],
+            )
+            app.state.tv_manager.register_mock_transport(tv_id, mock_tv)
+            await client.post(f"/api/tvs/{tv_id}/pair", json={"timeout_seconds": 5})
+
+            before_snaps = (
+                set(cfg.snapshots_dir.iterdir()) if cfg.snapshots_dir.exists() else set()
+            )
+
+            # List live TV photos without creating any snapshot
+            photos_res = await client.get(f"/api/tvs/{tv_id}/tv-photos")
+            assert photos_res.status_code == 200
+            photos = photos_res.json()
+            assert [p["content_id"] for p in photos] == ["MY_F0001", "MY_F0002", "SAM_0001"]
+            assert photos[0]["thumbnail_url"] == f"/api/tvs/{tv_id}/tv-photos/MY_F0001/thumbnail"
+
+            # Fetch live thumbnail directly from TV
+            thumb_res = await client.get(photos[1]["thumbnail_url"])
+            assert thumb_res.status_code == 200
+            assert thumb_res.headers["content-type"] == "image/jpeg"
+            assert thumb_res.content.startswith(b"\xff\xd8")
+
+            # Verify nothing was persisted to snapshots or previews directories
+            after_snaps = (
+                set(cfg.snapshots_dir.iterdir()) if cfg.snapshots_dir.exists() else set()
+            )
+            assert after_snaps == before_snaps
+            assert not cfg.previews_dir.exists() or list(cfg.previews_dir.iterdir()) == []
+
+            # Create tv_photos source selecting only a subset (MY_F0002)
+            src_res = await client.post(
+                f"/api/tvs/{tv_id}/sources",
+                json={
+                    "name": "Selected TV Subset",
+                    "source_type": "tv_photos",
+                    "weight": 2,
+                    "config": {
+                        "tv_photo_category": "my_photos",
+                        "tv_photo_ids": ["MY_F0002"],
+                    },
+                },
+            )
+            assert src_res.status_code == 201
+            src_id = src_res.json()["id"]
+
+            # Preview compose fetches thumbnail live from TV in memory
+            prev_res = await client.post(
+                "/api/preview/compose",
+                json={"tv_id": tv_id, "source_id": src_id},
+            )
+            assert prev_res.status_code == 200
+            prev_json = prev_res.json()
+            assert prev_json["layout_mode"] == "tv_photo"
+            assert "MY_F0002" in prev_json["asset_summary"]
+            assert prev_json["preview_data_url"].startswith("data:image/webp;base64,")
+
+            # Rotate displays only the selected subset photo without storing preview files
+            rot_res = await client.post(f"/api/tvs/{tv_id}/rotate", json={"force_wake": False})
+            assert rot_res.status_code == 200
+            assert rot_res.json()["status"] == "rotated"
+            upload = rot_res.json()["upload"]
+            assert upload["content_id"] == "MY_F0002"
+            assert upload["is_managed_upload"] is False
+            assert upload["preview_url"] == f"/api/tvs/{tv_id}/tv-photos/MY_F0002/thumbnail"
+            assert not cfg.previews_dir.exists() or list(cfg.previews_dir.iterdir()) == []

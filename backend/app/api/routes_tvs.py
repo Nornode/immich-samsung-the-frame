@@ -13,7 +13,14 @@ from sqlalchemy.orm import selectinload
 from ..curation.selector import NoEligibleAssetsError
 from ..database import get_db_session
 from ..immich.client import ImmichClientError
-from ..models import CurationSource, FrameTV, TVQueuedArtwork, TVUploadLedger
+from ..immich.connections import clear_stale_overrides, get_sources_by_tv, get_sources_for_tv
+from ..models import (
+    FrameTV,
+    FrameTVAllowedConnection,
+    ImmichConnection,
+    TVQueuedArtwork,
+    TVUploadLedger,
+)
 from ..schemas import (
     ArtModeToggleRequest,
     DiscoveredTV,
@@ -37,9 +44,12 @@ router = APIRouter(prefix="/api/tvs", tags=["tvs"])
 
 
 def ledger_to_schema(entry: TVUploadLedger) -> UploadLedgerRead:
-    preview_url = (
-        f"/api/previews/{entry.preview_filename}" if entry.preview_filename else None
-    )
+    if entry.preview_filename:
+        preview_url: str | None = f"/api/previews/{entry.preview_filename}"
+    elif entry.layout_mode == "tv_photo" and entry.content_id:
+        preview_url = f"/api/tvs/{entry.tv_id}/tv-photos/{entry.content_id}/thumbnail"
+    else:
+        preview_url = None
     return UploadLedgerRead(
         id=entry.id,
         tv_id=entry.tv_id,
@@ -52,28 +62,38 @@ def ledger_to_schema(entry: TVUploadLedger) -> UploadLedgerRead:
         asset_summary=entry.asset_summary,
         uploaded_at=entry.uploaded_at,
         is_managed_upload=entry.is_managed_upload,
+        immich_connection_id=entry.immich_connection_id,
+        immich_connection_name=entry.immich_connection_name,
+        presentation=entry.presentation,
         deleted_from_tv_at=entry.deleted_from_tv_at,
     )
 
 
 def queued_to_schema(entry: TVQueuedArtwork) -> QueuedArtworkRead:
-    preview_url = (
-        f"/api/previews/{entry.preview_filename}" if entry.preview_filename else None
-    )
+    if entry.preview_filename:
+        preview_url: str | None = f"/api/previews/{entry.preview_filename}"
+    elif entry.layout_mode == "tv_photo" and entry.tv_photo and entry.tv_photo.get("content_id"):
+        cid = entry.tv_photo["content_id"]
+        preview_url = f"/api/tvs/{entry.tv_id}/tv-photos/{cid}/thumbnail"
+    else:
+        preview_url = None
     return QueuedArtworkRead(
         id=entry.id,
         tv_id=entry.tv_id,
+        immich_connection_id=entry.immich_connection_id,
+        immich_connection_name=entry.immich_connection_name,
         asset_ids=entry.asset_ids,
         layout_mode=entry.layout_mode,
         source_id=entry.source_id,
         source_name=entry.source_name,
         preview_url=preview_url,
         asset_summary=entry.asset_summary,
+        presentation=entry.presentation,
         queued_at=entry.queued_at,
     )
 
 
-def tv_to_schema(tv: FrameTV) -> FrameTVRead:
+def tv_to_schema(tv: FrameTV, sources_count: int | None = None) -> FrameTVRead:
     active_uploads = [u for u in tv.uploads if u.deleted_from_tv_at is None]
     latest = active_uploads[0] if active_uploads else (tv.uploads[0] if tv.uploads else None)
     return FrameTVRead(
@@ -97,6 +117,8 @@ def tv_to_schema(tv: FrameTV) -> FrameTVRead:
         matte_size_pct=tv.matte_size_pct,
         portrait_pairing_enabled=tv.portrait_pairing_enabled,
         active_source_override_id=tv.active_source_override_id,
+        restrict_connections=tv.restrict_connections,
+        allowed_connection_ids=tv.allowed_connection_ids,
         last_rotated_at=tv.last_rotated_at,
         last_status=tv.last_status,
         last_error=tv.last_error,
@@ -104,9 +126,19 @@ def tv_to_schema(tv: FrameTV) -> FrameTVRead:
         updated_at=tv.updated_at,
         current_upload=ledger_to_schema(latest) if latest else None,
         queued_artwork=queued_to_schema(tv.queued_artwork) if tv.queued_artwork else None,
-        sources_count=len(tv.sources),
+        sources_count=len(tv.sources) if sources_count is None else sources_count,
         snapshots_count=len(tv.snapshots),
     )
+
+
+async def _validate_allowed_connection_ids(
+    session: AsyncSession, connection_ids: list[str]
+) -> list[str]:
+    unique_ids = list(dict.fromkeys(cid.strip() for cid in connection_ids if cid.strip()))
+    for cid in unique_ids:
+        if await session.get(ImmichConnection, cid) is None:
+            raise HTTPException(status_code=404, detail=f"Immich connection {cid} not found")
+    return unique_ids
 
 
 async def _load_tv_or_404(session: AsyncSession, tv_id: str) -> FrameTV:
@@ -117,6 +149,7 @@ async def _load_tv_or_404(session: AsyncSession, tv_id: str) -> FrameTV:
             selectinload(FrameTV.uploads),
             selectinload(FrameTV.snapshots),
             selectinload(FrameTV.queued_artwork),
+            selectinload(FrameTV.allowed_connection_links),
         )
         .where(FrameTV.id == tv_id)
     )
@@ -135,10 +168,13 @@ async def list_tvs(session: AsyncSession = Depends(get_db_session)) -> list[Fram
             selectinload(FrameTV.uploads),
             selectinload(FrameTV.snapshots),
             selectinload(FrameTV.queued_artwork),
+            selectinload(FrameTV.allowed_connection_links),
         )
         .order_by(FrameTV.created_at)
     )
-    return [tv_to_schema(tv) for tv in res.scalars().all()]
+    tvs = list(res.scalars().all())
+    by_tv = await get_sources_by_tv(session, tvs)
+    return [tv_to_schema(tv, sources_count=len(by_tv[tv.id])) for tv in tvs]
 
 
 @router.post("", response_model=FrameTVRead, status_code=status.HTTP_201_CREATED)
@@ -159,6 +195,11 @@ async def create_tv(
         str(settings.tokens_dir / f"tv_{tv_id}.token")
         if payload.transport_type == "samsung"
         else None
+    )
+    allowed_ids = (
+        await _validate_allowed_connection_ids(session, payload.allowed_connection_ids)
+        if payload.allowed_connection_ids
+        else []
     )
     tv = FrameTV(
         id=tv_id,
@@ -181,15 +222,20 @@ async def create_tv(
         matte_color=payload.matte_color,
         matte_size_pct=payload.matte_size_pct,
         portrait_pairing_enabled=payload.portrait_pairing_enabled,
+        restrict_connections=payload.restrict_connections,
         last_status="paired" if payload.transport_type == "mock" else "unpaired",
     )
+    if allowed_ids:
+        tv.allowed_connection_links = [
+            FrameTVAllowedConnection(tv_id=tv_id, connection_id=cid) for cid in allowed_ids
+        ]
     session.add(tv)
     await session.commit()
 
     tv = await _load_tv_or_404(session, tv_id)
     await request.app.state.scheduler.sync_tv_job(tv)
     await request.app.state.ha_service.publish_tv_discovery_and_state(tv.id)
-    return tv_to_schema(tv)
+    return tv_to_schema(tv, sources_count=len(await get_sources_for_tv(session, tv)))
 
 
 @router.post("/discover", response_model=list[DiscoveredTV])
@@ -201,7 +247,7 @@ async def discover_tvs() -> list[DiscoveredTV]:
 @router.get("/{tv_id}", response_model=FrameTVRead)
 async def get_tv(tv_id: str, session: AsyncSession = Depends(get_db_session)) -> FrameTVRead:
     tv = await _load_tv_or_404(session, tv_id)
-    return tv_to_schema(tv)
+    return tv_to_schema(tv, sources_count=len(await get_sources_for_tv(session, tv)))
 
 
 @router.put("/{tv_id}", response_model=FrameTVRead)
@@ -222,16 +268,44 @@ async def update_tv(
             detail="Simulated mock TVs are disabled (set ALLOW_MOCK_TV=true to enable)",
         )
 
+    allowed_ids_update = updates.pop("allowed_connection_ids", None)
+    restrictions_changed = "restrict_connections" in updates or allowed_ids_update is not None
+
     for field, value in updates.items():
         if isinstance(value, str) and field in {"name", "ip_address", "mac_address"}:
             value = value.strip()
         setattr(tv, field, value)
 
+    if allowed_ids_update is not None:
+        validated_ids = await _validate_allowed_connection_ids(session, allowed_ids_update)
+        tv.allowed_connection_links = [
+            FrameTVAllowedConnection(tv_id=tv.id, connection_id=cid) for cid in validated_ids
+        ]
+
+    cleared_queue_files: tuple[str | None, str | None] | None = None
+    if restrictions_changed:
+        await session.flush()
+        await clear_stale_overrides(session)
+        if (
+            tv.queued_artwork is not None
+            and tv.queued_artwork.layout_mode != "tv_photo"
+            and not tv.is_connection_allowed(tv.queued_artwork.immich_connection_id)
+        ):
+            cleared_queue_files = (
+                tv.queued_artwork.jpeg_filename,
+                tv.queued_artwork.preview_filename,
+            )
+            await session.delete(tv.queued_artwork)
+            tv.queued_artwork = None
+
     await session.commit()
+    if cleared_queue_files is not None:
+        request.app.state.tv_manager.delete_queued_files(*cleared_queue_files)
+    session.expire_all()
     tv = await _load_tv_or_404(session, tv_id)
     await request.app.state.scheduler.sync_tv_job(tv)
     await request.app.state.ha_service.publish_tv_discovery_and_state(tv.id)
-    return tv_to_schema(tv)
+    return tv_to_schema(tv, sources_count=len(await get_sources_for_tv(session, tv)))
 
 
 @router.delete("/{tv_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -287,10 +361,10 @@ async def get_tv_status(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
 ) -> TVStatusResult:
+    await _load_tv_or_404(session, tv_id)
+    live_state = await request.app.state.tv_manager.sync_live_status_and_artwork(tv_id)
+    session.expire_all()
     tv = await _load_tv_or_404(session, tv_id)
-    live_state = await request.app.state.tv_manager.get_live_state(tv)
-    tv.last_status = live_state.value
-    await session.commit()
 
     active_uploads = [u for u in tv.uploads if u.deleted_from_tv_at is None]
     latest = active_uploads[0] if active_uploads else (tv.uploads[0] if tv.uploads else None)
@@ -340,6 +414,7 @@ async def queue_next_tv_artwork(
             source_id=body.source_id,
             source_name=body.source_name,
             asset_summary=body.asset_summary,
+            immich_connection_id=body.immich_connection_id,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -374,7 +449,7 @@ async def pause_tv(
     tv = await _load_tv_or_404(session, tv_id)
     await request.app.state.scheduler.sync_tv_job(tv)
     await request.app.state.ha_service.publish_tv_discovery_and_state(tv.id)
-    return tv_to_schema(tv)
+    return tv_to_schema(tv, sources_count=len(await get_sources_for_tv(session, tv)))
 
 
 @router.post("/{tv_id}/resume", response_model=FrameTVRead)
@@ -389,7 +464,7 @@ async def resume_tv(
     tv = await _load_tv_or_404(session, tv_id)
     await request.app.state.scheduler.sync_tv_job(tv)
     await request.app.state.ha_service.publish_tv_discovery_and_state(tv.id)
-    return tv_to_schema(tv)
+    return tv_to_schema(tv, sources_count=len(await get_sources_for_tv(session, tv)))
 
 
 @router.post("/{tv_id}/source-override", response_model=FrameTVRead)
@@ -400,18 +475,18 @@ async def set_source_override(
     session: AsyncSession = Depends(get_db_session),
 ) -> FrameTVRead:
     tv = await _load_tv_or_404(session, tv_id)
+    eligible = await get_sources_for_tv(session, tv)
     if payload.source_id:
-        src = await session.get(CurationSource, payload.source_id)
-        if src is None or src.tv_id != tv_id:
+        if payload.source_id not in {s.id for s in eligible}:
             raise HTTPException(status_code=404, detail="Curation source not found for this TV")
-        tv.active_source_override_id = src.id
+        tv.active_source_override_id = payload.source_id
     else:
         tv.active_source_override_id = None
 
     await session.commit()
     tv = await _load_tv_or_404(session, tv_id)
     await request.app.state.ha_service.publish_tv_discovery_and_state(tv.id)
-    return tv_to_schema(tv)
+    return tv_to_schema(tv, sources_count=len(eligible))
 
 
 @router.post("/{tv_id}/artmode")

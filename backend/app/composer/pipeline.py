@@ -16,6 +16,7 @@ from .diptych import (
     parse_hex_rgb,
 )
 from .edits import PhotoEditConfig, apply_photo_edits
+from .samsung_matte import get_samsung_matte_style_spec, render_samsung_matte_preview
 from .smart_crop import compute_smart_crop, normalize_image
 
 
@@ -24,6 +25,7 @@ class StyleConfig:
     """Visual framing configuration for rendering a Frame TV image."""
 
     landscape_matte_mode: str = "none"  # "none" | "rendered" | "samsung"
+    samsung_matte_id: str = "none"
     matte_color: str = "#F4F1EA"
     matte_size_pct: float = 6.0
     jpeg_quality: int = 92
@@ -42,7 +44,68 @@ class ComposedArtwork:
     height: int = CANVAS_HEIGHT
 
 
-def _encode_outputs(canvas: Image.Image, jpeg_quality: int) -> tuple[bytes, bytes]:
+def build_presentation_snapshot(
+    style: StyleConfig,
+    layout_mode: str,
+    portrait_pairing_enabled: bool = True,
+) -> dict[str, Any]:
+    """Serialize framing, matte, and photo edits into a portable JSON-safe dict."""
+    return {
+        "landscape_matte_mode": style.landscape_matte_mode,
+        "samsung_matte_id": style.samsung_matte_id,
+        "matte_color": style.matte_color,
+        "matte_size_pct": float(style.matte_size_pct),
+        "portrait_pairing_enabled": bool(portrait_pairing_enabled),
+        "layout_mode": layout_mode,
+        "edits": {
+            "grayscale": bool(style.edits.grayscale),
+            "grain_intensity": int(style.edits.grain_intensity),
+            "contrast": int(style.edits.contrast),
+            "brightness": int(style.edits.brightness),
+            "warmth": int(style.edits.warmth),
+            "vignette": int(style.edits.vignette),
+        },
+    }
+
+
+def style_from_presentation(
+    presentation: dict[str, Any] | None,
+    fallback: StyleConfig,
+) -> StyleConfig:
+    """Reconstruct a StyleConfig from a saved presentation snapshot, falling back cleanly."""
+    if not isinstance(presentation, dict) or not presentation:
+        return fallback
+    edits_dict = presentation.get("edits")
+    edits = (
+        PhotoEditConfig.from_source_config(edits_dict)
+        if isinstance(edits_dict, dict)
+        else fallback.edits
+    )
+    if not fallback.edits.is_identity:
+        edits = fallback.edits
+    return StyleConfig(
+        landscape_matte_mode=str(
+            presentation.get("landscape_matte_mode") or fallback.landscape_matte_mode
+        ),
+        samsung_matte_id=str(
+            presentation.get("samsung_matte_id") or fallback.samsung_matte_id
+        ),
+        matte_color=str(presentation.get("matte_color") or fallback.matte_color),
+        matte_size_pct=float(
+            presentation.get("matte_size_pct")
+            if presentation.get("matte_size_pct") is not None
+            else fallback.matte_size_pct
+        ),
+        jpeg_quality=fallback.jpeg_quality,
+        edits=edits,
+    )
+
+
+def _encode_outputs(
+    canvas: Image.Image,
+    jpeg_quality: int,
+    preview_samsung_matte_id: str | None = None,
+) -> tuple[bytes, bytes]:
     jpeg_buf = io.BytesIO()
     canvas.save(
         jpeg_buf,
@@ -52,7 +115,12 @@ def _encode_outputs(canvas: Image.Image, jpeg_quality: int) -> tuple[bytes, byte
         optimize=True,
     )
 
-    preview = canvas.resize((960, 540), Image.Resampling.LANCZOS)
+    if preview_samsung_matte_id and preview_samsung_matte_id != "none":
+        preview = render_samsung_matte_preview(
+            canvas, preview_samsung_matte_id, canvas_size=(960, 540)
+        )
+    else:
+        preview = canvas.resize((960, 540), Image.Resampling.LANCZOS)
     webp_buf = io.BytesIO()
     preview.save(webp_buf, format="WEBP", quality=84, method=4)
     return jpeg_buf.getvalue(), webp_buf.getvalue()
@@ -97,19 +165,29 @@ def compose_frame_artwork(
         raise ValueError("At least one image is required to compose Frame artwork")
 
     matte_rgb = parse_hex_rgb(style.matte_color)
+    if style.landscape_matte_mode == "samsung" and style.samsung_matte_id != "none":
+        portrait_matte_color, portrait_matte_pct = get_samsung_matte_style_spec(
+            style.samsung_matte_id
+        )
+        if portrait_matte_pct <= 0:
+            portrait_matte_pct = style.matte_size_pct
+    else:
+        portrait_matte_color = style.matte_color
+        portrait_matte_pct = style.matte_size_pct
+    portrait_matte_rgb = parse_hex_rgb(portrait_matte_color)
 
     if requested_mode == "diptych" and len(raw_images_with_faces) >= 2:
         left_raw, left_faces = raw_images_with_faces[0]
         right_raw, right_faces = raw_images_with_faces[1]
-        left_img = normalize_image(left_raw, bg_rgb=matte_rgb)
-        right_img = normalize_image(right_raw, bg_rgb=matte_rgb)
+        left_img = normalize_image(left_raw, bg_rgb=portrait_matte_rgb)
+        right_img = normalize_image(right_raw, bg_rgb=portrait_matte_rgb)
         canvas = compose_diptych(
             left_img=left_img,
             left_faces=left_faces,
             right_img=right_img,
             right_faces=right_faces,
-            matte_color=style.matte_color,
-            matte_size_pct=style.matte_size_pct,
+            matte_color=portrait_matte_color,
+            matte_size_pct=portrait_matte_pct,
             edits=style.edits,
         )
         jpeg_bytes, preview_webp = _encode_outputs(canvas, style.jpeg_quality)
@@ -128,8 +206,8 @@ def compose_frame_artwork(
     if requested_mode == "matted_fit" or (img.height > img.width and requested_mode == "landscape"):
         canvas = _compose_matted_fit(
             img,
-            matte_color=style.matte_color,
-            matte_size_pct=style.matte_size_pct,
+            matte_color=portrait_matte_color,
+            matte_size_pct=portrait_matte_pct,
             edits=style.edits,
         )
         jpeg_bytes, preview_webp = _encode_outputs(canvas, style.jpeg_quality)
@@ -172,7 +250,7 @@ def compose_frame_artwork(
     crop = compute_smart_crop(img, CANVAS_WIDTH / CANVAS_HEIGHT, faces_raw=faces_raw)
     if crop.fit_fallback:
         canvas = _compose_matted_fit(
-            img, style.matte_color, style.matte_size_pct, edits=style.edits
+            img, portrait_matte_color, portrait_matte_pct, edits=style.edits
         )
         layout_mode = "matted_fit"
     else:
@@ -182,7 +260,16 @@ def compose_frame_artwork(
         canvas = apply_photo_edits(cropped, style.edits)
         layout_mode = "landscape"
 
-    jpeg_bytes, preview_webp = _encode_outputs(canvas, style.jpeg_quality)
+    preview_matte = (
+        style.samsung_matte_id
+        if layout_mode == "landscape" and style.landscape_matte_mode == "samsung"
+        else None
+    )
+    jpeg_bytes, preview_webp = _encode_outputs(
+        canvas,
+        style.jpeg_quality,
+        preview_samsung_matte_id=preview_matte,
+    )
     return ComposedArtwork(
         jpeg_bytes=jpeg_bytes,
         preview_webp_bytes=preview_webp,

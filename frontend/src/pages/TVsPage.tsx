@@ -1,17 +1,21 @@
 import { useState, type FormEvent } from "react";
 import {
+  ArrowRight,
   Camera,
   Link2,
   ListPlus,
+  Lock,
   Pencil,
   Plus,
   Radar,
   Sun,
   Trash2,
   Tv,
+  Users,
 } from "lucide-react";
 
 import { api } from "../api/client";
+import { ImmichAssetLinks } from "../components/ImmichAssetLinks";
 import { Modal } from "../components/Modal";
 import { SnapshotsModal } from "../components/SnapshotsModal";
 import { StatusBadge } from "../components/StatusBadge";
@@ -19,7 +23,7 @@ import type {
   DiscoveredTV,
   FrameTV,
   FrameTVPayload,
-  LandscapeMatteMode,
+  ImmichConnection,
   ModelYear,
   SettingsRead,
   TransportType,
@@ -27,29 +31,11 @@ import type {
 
 interface TVsPageProps {
   settings: SettingsRead | null;
+  connections: ImmichConnection[];
   tvs: FrameTV[];
   onRefresh: () => Promise<void>;
+  onOpenCuration?: (tvId: string) => void;
 }
-
-// Approximations of the Samsung Frame's built-in matte colours (Samsung publishes no hex values)
-const MATTE_SWATCHES = [
-  { label: "Black", hex: "#1A1A1A" },
-  { label: "Neutral", hex: "#CFCBC2" },
-  { label: "Antique", hex: "#D6C9AE" },
-  { label: "Warm", hex: "#E6D9C2" },
-  { label: "Polar", hex: "#F2F2EF" },
-  { label: "Sand", hex: "#D9C7A8" },
-  { label: "Seafoam", hex: "#BFD4CB" },
-  { label: "Sage", hex: "#A9B49A" },
-  { label: "Burgundy", hex: "#6B2A33" },
-  { label: "Navy", hex: "#23304A" },
-  { label: "Apricot", hex: "#E8B58E" },
-  { label: "Byzantine", hex: "#7A3E6B" },
-  { label: "Lavender", hex: "#B9AED0" },
-  { label: "Red-orange", hex: "#C5503A" },
-  { label: "Sky blue", hex: "#A9C6DC" },
-  { label: "Turquoise", hex: "#3F9AA3" },
-];
 
 const DEFAULT_FORM: FrameTVPayload = {
   name: "Living Room Frame",
@@ -69,9 +55,11 @@ const DEFAULT_FORM: FrameTVPayload = {
   matte_color: "#F4F1EA",
   matte_size_pct: 6,
   portrait_pairing_enabled: true,
+  restrict_connections: false,
+  allowed_connection_ids: [],
 };
 
-export function TVsPage({ settings, tvs, onRefresh }: TVsPageProps) {
+export function TVsPage({ settings, connections, tvs, onRefresh, onOpenCuration }: TVsPageProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTv, setEditingTv] = useState<FrameTV | null>(null);
   const [form, setForm] = useState<FrameTVPayload>(DEFAULT_FORM);
@@ -116,6 +104,8 @@ export function TVsPage({ settings, tvs, onRefresh }: TVsPageProps) {
       matte_color: tv.matte_color,
       matte_size_pct: tv.matte_size_pct,
       portrait_pairing_enabled: tv.portrait_pairing_enabled,
+      restrict_connections: Boolean(tv.restrict_connections),
+      allowed_connection_ids: tv.allowed_connection_ids ?? [],
     });
     setModalOpen(true);
   }
@@ -312,6 +302,22 @@ export function TVsPage({ settings, tvs, onRefresh }: TVsPageProps) {
                     {tv.name}
                   </h3>
                   <StatusBadge status={tv.last_status} paused={tv.paused} paired={tv.paired} />
+                  {tv.restrict_connections ? (
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--md-sys-color-secondary-container)] px-2.5 py-1 text-xs font-medium text-[var(--md-sys-color-on-secondary-container)]">
+                      <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      Locked:{" "}
+                      {(tv.allowed_connection_ids ?? [])
+                        .map((id) => connections.find((c) => c.id === id)?.name ?? id.slice(0, 6))
+                        .join(", ") || "None"}
+                    </span>
+                  ) : (
+                    connections.length > 1 && (
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--md-sys-color-surface-container-high)] px-2.5 py-1 text-xs font-medium text-[var(--md-sys-color-on-surface-variant)]">
+                        <Users className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        Shared (All accounts)
+                      </span>
+                    )
+                  )}
                   {tv.queued_artwork && (
                     <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--md-sys-color-primary-container)] px-2.5 py-1 text-xs font-medium text-[var(--md-sys-color-on-primary-container)]">
                       <ListPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -348,9 +354,14 @@ export function TVsPage({ settings, tvs, onRefresh }: TVsPageProps) {
                 {tv.queued_artwork && (
                   <p className="mt-3 rounded-2xl bg-[var(--md-sys-color-primary-container)]/50 px-3.5 py-2 text-xs text-[var(--md-sys-color-on-primary-container)]">
                     <strong>Next image queued:</strong>{" "}
-                    {tv.queued_artwork.asset_summary ||
-                      tv.queued_artwork.source_name ||
-                      tv.queued_artwork.layout_mode}{" "}
+                    <ImmichAssetLinks
+                      immichUrl={settings?.immich_url}
+                      assetIds={tv.queued_artwork.asset_ids}
+                      assetSummary={tv.queued_artwork.asset_summary}
+                      fallbackText={
+                        tv.queued_artwork.source_name || tv.queued_artwork.layout_mode
+                      }
+                    />{" "}
                     — will push automatically once the TV is online in Art Mode.
                   </p>
                 )}
@@ -620,133 +631,149 @@ export function TVsPage({ settings, tvs, onRefresh }: TVsPageProps) {
             </div>
           </div>
 
-          <fieldset className="md-card-outlined min-w-0 rounded-2xl p-4">
+          <fieldset className="md-card-outlined min-w-0 space-y-3 rounded-2xl p-4">
             <legend className="px-1.5 text-sm font-medium text-[var(--md-sys-color-on-surface)]">
-              Landscape Matte &amp; Portrait Framing
+              Immich Account Access
             </legend>
-            <div className="mt-2 grid gap-2 sm:grid-cols-3">
-              {[
-                { value: "none", label: "Full-Bleed 16:9", desc: "Edge-to-edge" },
-                { value: "rendered", label: "Gallery Matte", desc: "Rendered paper border" },
-                { value: "samsung", label: "Samsung Matte", desc: "Native TV matte" },
-              ].map((opt) => (
-                <label
-                  key={opt.value}
-                  className={`flex cursor-pointer items-start gap-2.5 rounded-2xl border p-3 text-xs transition ${
-                    form.landscape_matte_mode === opt.value
-                      ? "border-[var(--md-sys-color-primary)] bg-[var(--md-sys-color-secondary-container)]/50"
-                      : "border-[var(--md-sys-color-outline-variant)]"
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="landscape_matte_mode"
-                    value={opt.value}
-                    checked={form.landscape_matte_mode === opt.value}
-                    onChange={() =>
-                      setForm({
-                        ...form,
-                        landscape_matte_mode: opt.value as LandscapeMatteMode,
-                      })
-                    }
-                    className="mt-0.5 accent-[var(--md-sys-color-primary)]"
-                  />
-                  <span>
-                    <strong className="block text-[var(--md-sys-color-on-surface)]">
-                      {opt.label}
-                    </strong>
-                    <span className="text-[var(--md-sys-color-on-surface-variant)]">
-                      {opt.desc}
-                    </span>
-                  </span>
-                </label>
-              ))}
-            </div>
-
-            <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-center">
-              <div className="min-w-0">
-                <span className="block text-xs font-medium text-[var(--md-sys-color-on-surface-variant)]">
-                  Gallery Matte Paper Color
-                </span>
-                <div className="mt-2 flex flex-wrap items-center gap-2.5">
-                  {MATTE_SWATCHES.map((s) => (
-                    <button
-                      key={s.hex}
-                      type="button"
-                      title={s.label}
-                      aria-label={`Matte color ${s.label}`}
-                      onClick={() => setForm({ ...form, matte_color: s.hex })}
-                      className={`h-8 w-8 rounded-full border ${
-                        form.matte_color.toUpperCase() === s.hex
-                          ? "ring-2 ring-[var(--md-sys-color-primary)] ring-offset-2"
-                          : "border-[var(--md-sys-color-outline)]"
-                      }`}
-                      style={{ backgroundColor: s.hex }}
-                    />
-                  ))}
-                  <input
-                    type="color"
-                    aria-label="Custom matte hex color"
-                    value={form.matte_color}
-                    onChange={(e) => setForm({ ...form, matte_color: e.target.value.toUpperCase() })}
-                    className="h-8 w-10 cursor-pointer rounded-lg border border-[var(--md-sys-color-outline)] bg-transparent p-0.5"
-                  />
-                </div>
-              </div>
-
-              <div className="min-w-0 flex-1">
-                <label
-                  htmlFor="matte-size"
-                  className="block text-xs font-medium text-[var(--md-sys-color-on-surface-variant)]"
-                >
-                  Matte Border Thickness ({form.matte_size_pct}%)
-                </label>
-                <input
-                  id="matte-size"
-                  name="matte_size_pct"
-                  type="range"
-                  min={2}
-                  max={14}
-                  step={0.5}
-                  value={form.matte_size_pct}
-                  onChange={(e) => setForm({ ...form, matte_size_pct: Number(e.target.value) })}
-                  className="mt-2 w-full accent-[var(--md-sys-color-primary)]"
-                />
-              </div>
-            </div>
-
-            <div className="md-card-filled mt-4 flex flex-col gap-3 rounded-2xl p-3 sm:flex-row sm:items-center sm:gap-4">
-              <div
-                className="flex aspect-video w-32 shrink-0 items-center justify-center rounded-lg border border-[var(--md-sys-color-outline-variant)] shadow-xs"
-                style={{
-                  backgroundColor: form.matte_color,
-                  padding: `${Math.max(4, form.matte_size_pct * 1.1)}px`,
-                }}
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-2xl border p-3 text-xs transition ${
+                  !form.restrict_connections
+                    ? "border-[var(--md-sys-color-primary)] bg-[var(--md-sys-color-secondary-container)]/50"
+                    : "border-[var(--md-sys-color-outline-variant)]"
+                }`}
               >
-                <div className="grid h-full w-full grid-cols-2 gap-1.5">
-                  <div className="bg-zinc-400/70" />
-                  <div className="bg-zinc-500/70" />
-                </div>
-              </div>
-              <div className="min-w-0 space-y-2 text-xs text-[var(--md-sys-color-on-surface-variant)]">
-                <label className="flex items-center gap-2 font-medium text-[var(--md-sys-color-on-surface)]">
-                  <input
-                    type="checkbox"
-                    name="portrait_pairing_enabled"
-                    checked={form.portrait_pairing_enabled}
-                    onChange={(e) =>
-                      setForm({ ...form, portrait_pairing_enabled: e.target.checked })
-                    }
-                    className="h-4 w-4 accent-[var(--md-sys-color-primary)]"
-                  />
-                  Pair two portrait photos side-by-side (Diptych)
-                </label>
-                <p>
-                  Portrait pairs always use your gallery matte color &amp; border thickness above.
-                </p>
-              </div>
+                <input
+                  type="radio"
+                  name="restrict_connections"
+                  checked={!form.restrict_connections}
+                  onChange={() =>
+                    setForm({ ...form, restrict_connections: false, allowed_connection_ids: [] })
+                  }
+                  className="mt-0.5 accent-[var(--md-sys-color-primary)]"
+                />
+                <span>
+                  <strong className="block text-[var(--md-sys-color-on-surface)]">
+                    All Immich Accounts (Shared TV)
+                  </strong>
+                  <span className="text-[var(--md-sys-color-on-surface-variant)]">
+                    Allows curation sets from any connected user
+                  </span>
+                </span>
+              </label>
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-2xl border p-3 text-xs transition ${
+                  form.restrict_connections
+                    ? "border-[var(--md-sys-color-primary)] bg-[var(--md-sys-color-secondary-container)]/50"
+                    : "border-[var(--md-sys-color-outline-variant)]"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="restrict_connections"
+                  checked={Boolean(form.restrict_connections)}
+                  onChange={() => setForm({ ...form, restrict_connections: true })}
+                  className="mt-0.5 accent-[var(--md-sys-color-primary)]"
+                />
+                <span>
+                  <strong className="block text-[var(--md-sys-color-on-surface)]">
+                    Specific Account(s) Only
+                  </strong>
+                  <span className="text-[var(--md-sys-color-on-surface-variant)]">
+                    Locks this TV to selected user(s) (fail-closed)
+                  </span>
+                </span>
+              </label>
             </div>
+            {form.restrict_connections && (
+              <div className="space-y-1.5 pt-1">
+                {connections.length === 0 ? (
+                  <p className="text-xs text-[var(--md-sys-color-on-surface-variant)]">
+                    No Immich accounts connected yet. Add accounts in Settings → Immich.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {connections.map((conn) => {
+                      const selectedIds = form.allowed_connection_ids ?? [];
+                      const checked = selectedIds.includes(conn.id);
+                      return (
+                        <label
+                          key={conn.id}
+                          className={`flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition ${
+                            checked
+                              ? "border-[var(--md-sys-color-primary)] bg-[var(--md-sys-color-primary)] text-[var(--md-sys-color-on-primary)]"
+                              : "border-[var(--md-sys-color-outline-variant)] bg-[var(--md-sys-color-surface-container-lowest)] text-[var(--md-sys-color-on-surface)]"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              const next = checked
+                                ? selectedIds.filter((id) => id !== conn.id)
+                                : [...selectedIds, conn.id];
+                              setForm({ ...form, allowed_connection_ids: next });
+                            }}
+                            className="sr-only"
+                          />
+                          <span>{conn.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+                {(form.allowed_connection_ids ?? []).length === 0 && (
+                  <p className="text-xs text-[var(--md-sys-color-error)]">
+                    No account selected — this TV will not display any Immich photos until you
+                    select at least one account.
+                  </p>
+                )}
+              </div>
+            )}
           </fieldset>
+
+          <div className="md-card-filled flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-[var(--md-sys-color-on-surface)]">
+                Landscape Matte &amp; Portrait Framing
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--md-sys-color-on-surface-variant)]">
+                {editingTv ? (
+                  <>
+                    Current:{" "}
+                    <strong className="text-[var(--md-sys-color-on-surface)]">
+                      {editingTv.landscape_matte_mode === "samsung"
+                        ? `Samsung Matte (${editingTv.samsung_matte_id})`
+                        : editingTv.landscape_matte_mode === "rendered"
+                          ? `Gallery Matte (${editingTv.matte_size_pct}%)`
+                          : "Full-Bleed 16:9"}
+                    </strong>{" "}
+                    ·{" "}
+                    {editingTv.portrait_pairing_enabled
+                      ? "Portrait Diptychs On"
+                      : "Single Portrait Fit"}
+                    . Visual framing &amp; mattes are managed centrally in Curation Studio.
+                  </>
+                ) : (
+                  "Visual framing, mattes, and portrait pairing are configured in Curation Studio after creating the TV."
+                )}
+              </p>
+            </div>
+            {editingTv && onOpenCuration && (
+              <button
+                type="button"
+                onClick={() => {
+                  const id = editingTv.id;
+                  setModalOpen(false);
+                  onOpenCuration(id);
+                }}
+                className="md-btn-tonal inline-flex shrink-0 items-center gap-1.5 px-4 py-2 text-xs"
+              >
+                <span>Edit in Studio</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
 
           <div className="flex flex-col-reverse gap-2.5 border-t border-[var(--md-sys-color-outline-variant)] pt-4 sm:flex-row sm:justify-end">
             <button

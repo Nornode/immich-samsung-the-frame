@@ -237,3 +237,43 @@ def test_photo_edits_identity_and_adjustments() -> None:
         warmth=15,
         vignette=0,
     )
+
+
+def test_samsung_matte_mode_keeps_tv_jpeg_full_bleed_and_renders_preview() -> None:
+    from app.composer.samsung_matte import render_samsung_matte_preview
+
+    # Deep blue landscape photo
+    raw = _make_jpeg_bytes(1920, 1080, color=(20, 80, 210))
+    result = compose_frame_artwork(
+        [(raw, [])],
+        requested_mode="landscape",
+        style=StyleConfig(
+            landscape_matte_mode="samsung",
+            samsung_matte_id="modern_warm",
+        ),
+    )
+    assert result.layout_mode == "landscape"
+
+    # Uploaded 4K JPEG must remain full-bleed (top-left quadrant is red from _make_jpeg_bytes)
+    tv_img = Image.open(io.BytesIO(result.jpeg_bytes))
+    assert tv_img.size == (3840, 2160)
+    tr, tg, tb = tv_img.getpixel((10, 10))
+    assert tr > tb + 100
+
+    # WebUI preview WebP must render the warm Samsung matte border (#E6D9C2) around the photo
+    prev_img = Image.open(io.BytesIO(result.preview_webp_bytes))
+    assert prev_img.size == (960, 540)
+    pr, pg, pb = prev_img.getpixel((8, 8))
+    assert pr > 200 and pg > 190 and pr > pb + 15
+    cr, cg, cb = prev_img.getpixel((650, 400))
+    assert cb > cr + 100
+
+    # Non-16:9 portrait TV photo with shadowbox_polar matte fits cleanly without cropping
+    portrait_img = Image.new("RGB", (600, 900), (40, 160, 80))
+    matted_tv_photo = render_samsung_matte_preview(portrait_img, "shadowbox_polar")
+    assert matted_tv_photo.size == (960, 540)
+    mr, mg, mb = matted_tv_photo.getpixel((10, 10))
+    assert mr > 225 and mg > 225 and mb > 225
+    pr2, pg2, pb2 = matted_tv_photo.getpixel((480, 270))
+    assert pg2 > pr2 + 50
+

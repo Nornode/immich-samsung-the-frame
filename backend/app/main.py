@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .api.routes_favorites import router as favorites_router
 from .api.routes_homeassistant import router as ha_router
+from .api.routes_immich import router as immich_router
 from .api.routes_settings import router as settings_router
 from .api.routes_snapshots import router as snapshots_router
 from .api.routes_sources import router as sources_router
@@ -93,6 +94,7 @@ def create_app(
     install_origin_protection(app, extra_hosts)
 
     app.include_router(settings_router)
+    app.include_router(immich_router)
     app.include_router(tvs_router)
     app.include_router(sources_router)
     app.include_router(favorites_router)

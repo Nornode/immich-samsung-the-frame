@@ -373,3 +373,172 @@ async def test_queue_next_artwork_while_unreachable_and_deliver_when_online(
     assert after_res.status == "no_queue"
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sync_live_status_and_display_existing_photo_keep_current_upload_in_sync(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import select
+
+    from app.models import TVUploadLedger
+
+    cfg = Settings(data_dir=tmp_path, allow_mock_tv=True)
+    engine, session_factory = create_engine_and_sessionmaker(cfg)
+    await init_db(engine, session_factory, cfg)
+
+    async with session_factory() as session:
+        await set_setting_value(session, "immich_url", "http://immich.local:2283")
+        await set_setting_value(session, "immich_api_key", "key-123")
+        tv = FrameTV(
+            id="tv-sync",
+            name="Sync TV",
+            ip_address="tv-sync.example.invalid",
+            transport_type="mock",
+            paired=True,
+            landscape_matte_mode="samsung",
+            samsung_matte_id="modern_warm",
+        )
+        src = CurationSource(
+            id="src-sync",
+            tv_id="tv-sync",
+            name="Main",
+            source_type="album",
+            config_json=json.dumps({"album_ids": ["alb-main"]}),
+        )
+        session.add_all([tv, src])
+        await session.commit()
+
+    manager = FrameTVManager(cfg, session_factory, immich_transport=_mock_immich_for_manager())
+    mock_tv = MockFrameTransport(
+        initial_state=TVPowerState.ART_MODE, preexisting_ids=["MY_F0001"]
+    )
+    manager.register_mock_transport("tv-sync", mock_tv)
+
+    # Capture baseline snapshot with MY_F0001, then rotate to an Immich upload
+    await manager.capture_tv_snapshot("tv-sync", name="Baseline", is_baseline=True)
+    rot = await manager.rotate_tv("tv-sync", manual=True)
+    assert rot.status == "rotated"
+    assert rot.ledger_entry is not None
+    uploaded_cid = rot.ledger_entry.content_id
+
+    # Display existing TV photo -> records tv_photo ledger entry so current_upload matches TV
+    await manager.display_existing_tv_photo("tv-sync", "MY_F0001", matte_id="flexible_polar")
+    async with session_factory() as session:
+        res = await session.execute(
+            select(TVUploadLedger)
+            .where(TVUploadLedger.tv_id == "tv-sync")
+            .order_by(TVUploadLedger.uploaded_at.desc())
+        )
+        latest = res.scalars().first()
+        assert latest is not None
+        assert latest.content_id == "MY_F0001"
+        assert latest.layout_mode == "tv_photo"
+        assert latest.preview_filename is not None
+
+    # External switch back to uploaded_cid on TV -> sync_live_status_and_artwork reconciles it
+    await mock_tv.select_image(uploaded_cid, show=True)
+    state = await manager.sync_live_status_and_artwork("tv-sync")
+    assert state == TVPowerState.ART_MODE
+    async with session_factory() as session:
+        res = await session.execute(
+            select(TVUploadLedger)
+            .where(TVUploadLedger.tv_id == "tv-sync")
+            .order_by(TVUploadLedger.uploaded_at.desc())
+        )
+        latest = res.scalars().first()
+        assert latest is not None
+        assert latest.content_id == uploaded_cid
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_favorite_preserves_presentation_and_replays_in_favorites_of_favorites(
+    tmp_path: Path,
+) -> None:
+    from app.models import TVFavoriteAsset, TVUploadLedger
+
+    cfg = Settings(data_dir=tmp_path, allow_mock_tv=True)
+    engine, session_factory = create_engine_and_sessionmaker(cfg)
+    await init_db(engine, session_factory, cfg)
+
+    async with session_factory() as session:
+        await set_setting_value(session, "immich_url", "http://immich.local:2283")
+        await set_setting_value(session, "immich_api_key", "key-123")
+        tv = FrameTV(
+            id="tv-fav-pres",
+            name="Fav Pres TV",
+            ip_address="tv-fav.example.invalid",
+            transport_type="mock",
+            paired=True,
+            landscape_matte_mode="samsung",
+            samsung_matte_id="modern_warm",
+        )
+        src = CurationSource(
+            id="src-fav-bw",
+            tv_id="tv-fav-pres",
+            name="B&W",
+            source_type="album",
+            config_json=json.dumps({"album_ids": ["alb-main"], "grayscale": True}),
+        )
+        session.add_all([tv, src])
+        await session.commit()
+
+    manager = FrameTVManager(cfg, session_factory, immich_transport=_mock_immich_for_manager())
+    mock_tv = MockFrameTransport(initial_state=TVPowerState.ART_MODE)
+    manager.register_mock_transport("tv-fav-pres", mock_tv)
+
+    # Rotate once -> records presentation_json with modern_warm + grayscale=True
+    rot1 = await manager.rotate_tv("tv-fav-pres", manual=True)
+    assert rot1.status == "rotated"
+    assert rot1.ledger_entry is not None
+    pres = rot1.ledger_entry.presentation
+    assert pres is not None
+    assert pres["landscape_matte_mode"] == "samsung"
+    assert pres["samsung_matte_id"] == "modern_warm"
+    assert pres["edits"]["grayscale"] is True
+
+    # Star asset with its presentation, then change TV matte and switch to favorites_of_favorites
+    async with session_factory() as session:
+        tv = await session.get(FrameTV, "tv-fav-pres")
+        assert tv is not None
+        tv.landscape_matte_mode = "none"
+        tv.samsung_matte_id = "none"
+        old_src = await session.get(CurationSource, "src-fav-bw")
+        assert old_src is not None
+        old_src.enabled = False
+        session.add(
+            TVFavoriteAsset(
+                id="fav-1",
+                tv_id="tv-fav-pres",
+                asset_id=rot1.ledger_entry.asset_ids[0],
+                presentation_json=json.dumps(pres),
+            )
+        )
+        session.add(
+            CurationSource(
+                id="src-fof",
+                tv_id="tv-fav-pres",
+                name="Best",
+                source_type="favorites_of_favorites",
+                config_json=json.dumps({"exclude_screenshots": False}),
+            )
+        )
+        await session.commit()
+
+    rot2 = await manager.rotate_tv("tv-fav-pres", manual=True)
+    assert rot2.status == "rotated"
+    assert rot2.ledger_entry is not None
+    # Mock TV should have received modern_warm matte from the saved favorite presentation!
+    assert mock_tv.matte_by_content_id[rot2.ledger_entry.content_id] == "modern_warm"
+    async with session_factory() as session:
+        ledger2 = await session.get(TVUploadLedger, rot2.ledger_entry.id)
+        assert ledger2 is not None
+        assert ledger2.presentation is not None
+        assert ledger2.presentation["samsung_matte_id"] == "modern_warm"
+        assert ledger2.presentation["edits"]["grayscale"] is True
+
+    await engine.dispose()
+
+

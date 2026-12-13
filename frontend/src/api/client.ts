@@ -9,6 +9,9 @@ import type {
   HomeAssistantTestResult,
   HomeAssistantYamlResponse,
   ImmichAlbumSummary,
+  ImmichConnection,
+  ImmichConnectionCreatePayload,
+  ImmichConnectionUpdatePayload,
   ImmichPersonSummary,
   ImmichTestResult,
   PairResult,
@@ -18,6 +21,7 @@ import type {
   SettingsRead,
   SnapshotRestoreResult,
   TVFavoriteRead,
+  TVPhotoEntry,
   TVSnapshotDetail,
   TVSnapshotSummary,
   TVStatusResult,
@@ -68,8 +72,47 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  listAlbums: () => request<ImmichAlbumSummary[]>("/api/immich/albums"),
-  listPeople: () => request<ImmichPersonSummary[]>("/api/immich/people"),
+  listAlbums: (connectionId?: string) =>
+    request<ImmichAlbumSummary[]>(
+      connectionId
+        ? `/api/immich/albums?connection_id=${encodeURIComponent(connectionId)}`
+        : "/api/immich/albums",
+    ),
+  listPeople: (connectionId?: string) =>
+    request<ImmichPersonSummary[]>(
+      connectionId
+        ? `/api/immich/people?connection_id=${encodeURIComponent(connectionId)}`
+        : "/api/immich/people",
+    ),
+
+  listImmichConnections: () =>
+    request<ImmichConnection[]>("/api/immich/connections"),
+  createImmichConnection: (payload: ImmichConnectionCreatePayload) =>
+    request<ImmichConnection>("/api/immich/connections", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateImmichConnection: (connectionId: string, payload: ImmichConnectionUpdatePayload) =>
+    request<ImmichConnection>(`/api/immich/connections/${connectionId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteImmichConnection: (connectionId: string) =>
+    request<void>(`/api/immich/connections/${connectionId}`, { method: "DELETE" }),
+  testImmichConnection: (
+    connectionId: string | null,
+    payload: { immich_url?: string; immich_api_key?: string } = {},
+  ) =>
+    request<ImmichTestResult>(
+      connectionId
+        ? `/api/immich/connections/${connectionId}/test`
+        : "/api/immich/connections/test",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  listConnectionAlbums: (connectionId: string) =>
+    request<ImmichAlbumSummary[]>(`/api/immich/connections/${connectionId}/albums`),
+  listConnectionPeople: (connectionId: string) =>
+    request<ImmichPersonSummary[]>(`/api/immich/connections/${connectionId}/people`),
 
   listTVs: () => request<FrameTV[]>("/api/tvs"),
   createTV: (payload: FrameTVPayload) =>
@@ -100,6 +143,7 @@ export const api = {
   queueNextArtwork: (
     tvId: string,
     payload: {
+      immich_connection_id?: string | null;
       asset_ids?: string[];
       layout_mode?: string;
       source_id?: string | null;
@@ -134,6 +178,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  listAllSources: (filters?: { connectionId?: string; tvId?: string }) => {
+    const params = new URLSearchParams();
+    if (filters?.connectionId) params.set("connection_id", filters.connectionId);
+    if (filters?.tvId) params.set("tv_id", filters.tvId);
+    const qs = params.toString();
+    return request<CurationSource[]>(`/api/sources${qs ? `?${qs}` : ""}`);
+  },
+  createGlobalSource: (payload: CurationSourcePayload) =>
+    request<CurationSource>("/api/sources", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   listSources: (tvId: string) =>
     request<CurationSource[]>(`/api/tvs/${tvId}/sources`),
   createSource: (tvId: string, payload: CurationSourcePayload) =>
@@ -166,9 +222,11 @@ export const api = {
   addTvFavorites: (
     tvId: string,
     payload: {
+      immich_connection_id?: string | null;
       asset_ids: string[];
       asset_summary?: string | null;
       preview_filename?: string | null;
+      presentation?: Record<string, unknown> | null;
     },
   ) =>
     request<TVFavoriteRead[]>(`/api/tvs/${tvId}/favorites`, {
@@ -221,6 +279,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  listTvPhotos: (tvId: string, refresh = false) =>
+    request<TVPhotoEntry[]>(`/api/tvs/${tvId}/tv-photos${refresh ? "?refresh=true" : ""}`),
   displayTVPhoto: (
     tvId: string,
     contentId: string,

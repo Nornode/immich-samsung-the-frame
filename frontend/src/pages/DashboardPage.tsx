@@ -7,6 +7,7 @@ import {
   Eye,
   History,
   ListPlus,
+  Lock,
   Pause,
   Play,
   RefreshCw,
@@ -21,12 +22,14 @@ import {
 
 import { api } from "../api/client";
 import { FrameMockup } from "../components/FrameMockup";
+import { ImmichAssetLinks } from "../components/ImmichAssetLinks";
 import { Modal } from "../components/Modal";
 import { SnapshotsModal } from "../components/SnapshotsModal";
 import { StatusBadge } from "../components/StatusBadge";
 import type {
   CurationSource,
   FrameTV,
+  ImmichConnection,
   PreviewComposeResult,
   SettingsRead,
   TVFavoriteRead,
@@ -35,9 +38,13 @@ import type {
 
 interface DashboardPageProps {
   settings: SettingsRead | null;
+  connections: ImmichConnection[];
   tvs: FrameTV[];
   onRefresh: () => Promise<void>;
-  onNavigate: (tab: "dashboard" | "tvs" | "sources" | "home-assistant" | "settings") => void;
+  onNavigate: (
+    tab: "dashboard" | "studio" | "history" | "settings",
+    settingsSection?: "tvs" | "immich" | "home-assistant",
+  ) => void;
 }
 
 function formatRelativeTime(iso?: string | null): string {
@@ -62,6 +69,7 @@ function getQueuedDeliveryNote(tv: FrameTV): string {
 
 export function DashboardPage({
   settings,
+  connections,
   tvs,
   onRefresh,
   onNavigate,
@@ -143,6 +151,8 @@ export function DashboardPage({
     assetIds: string[],
     assetSummary?: string | null,
     previewUrl?: string | null,
+    presentation?: Record<string, unknown> | null,
+    immichConnectionId?: string | null,
   ) {
     if (assetIds.length === 0) return;
     const key = `${tvId}:${assetIds.join(",")}`;
@@ -153,9 +163,11 @@ export function DashboardPage({
         await Promise.all(assetIds.map((aid) => api.removeTvFavorite(tvId, aid)));
       } else {
         await api.addTvFavorites(tvId, {
+          immich_connection_id: immichConnectionId ?? null,
           asset_ids: assetIds,
           asset_summary: assetSummary ?? null,
           preview_filename: extractPreviewFilename(previewUrl),
+          presentation: presentation ?? null,
         });
       }
       const updated = await api.listTvFavorites(tvId);
@@ -209,7 +221,8 @@ export function DashboardPage({
     }
   }
 
-  const needsImmich = !settings?.immich_url || !settings?.has_api_key;
+  const needsImmich =
+    connections.length === 0 && (!settings?.immich_url || !settings?.has_api_key);
   const needsTVs = tvs.length === 0;
 
   async function handleRotate(tv: FrameTV, forceWake = false) {
@@ -249,6 +262,7 @@ export function DashboardPage({
   async function handleQueueNext(
     tv: FrameTV,
     payload?: {
+      immich_connection_id?: string | null;
       asset_ids?: string[];
       layout_mode?: string;
       source_id?: string | null;
@@ -437,7 +451,7 @@ export function DashboardPage({
               {needsImmich && (
                 <button
                   type="button"
-                  onClick={() => onNavigate("settings")}
+                  onClick={() => onNavigate("settings", "immich")}
                   className="md-btn-filled inline-flex w-full items-center justify-center gap-2 px-5 py-2.5 text-sm sm:w-auto"
                 >
                   Connect Immich
@@ -447,7 +461,7 @@ export function DashboardPage({
               {needsTVs && (
                 <button
                   type="button"
-                  onClick={() => onNavigate("tvs")}
+                  onClick={() => onNavigate("settings", "tvs")}
                   className="md-btn-tonal inline-flex w-full items-center justify-center gap-2 px-5 py-2.5 text-sm sm:w-auto"
                 >
                   Add a Frame TV
@@ -506,6 +520,17 @@ export function DashboardPage({
                           paused={tv.paused}
                           paired={tv.paired}
                         />
+                        {tv.restrict_connections && (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--md-sys-color-secondary-container)] px-2.5 py-1 text-xs font-medium text-[var(--md-sys-color-on-secondary-container)]">
+                            <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            {(tv.allowed_connection_ids ?? [])
+                              .map(
+                                (id) =>
+                                  connections.find((c) => c.id === id)?.name ?? id.slice(0, 6),
+                              )
+                              .join(", ") || "Locked"}
+                          </span>
+                        )}
                         {tv.queued_artwork && (
                           <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--md-sys-color-primary-container)] px-2.5 py-1 text-xs font-medium text-[var(--md-sys-color-on-primary-container)]">
                             <ListPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -537,7 +562,23 @@ export function DashboardPage({
                     imageUrl={current?.preview_url}
                     alt={`${tv.name} currently displayed artwork`}
                     layoutMode={current?.layout_mode}
+                    matteMode={tv.landscape_matte_mode}
+                    samsungMatteId={tv.samsung_matte_id}
                     caption={
+                      current && (current.asset_summary || current.asset_ids.length > 0) ? (
+                        <ImmichAssetLinks
+                          immichUrl={settings?.immich_url}
+                          prefix={
+                            current.source_name
+                              ? `${current.immich_connection_name ? `${current.immich_connection_name} · ` : ""}${current.source_name} — `
+                              : null
+                          }
+                          assetIds={current.asset_ids}
+                          assetSummary={current.asset_summary}
+                        />
+                      ) : null
+                    }
+                    captionTitle={
                       current?.asset_summary
                         ? `${current.source_name ? `${current.source_name} — ` : ""}${current.asset_summary}`
                         : null
@@ -573,12 +614,21 @@ export function DashboardPage({
                               · {formatRelativeTime(tv.queued_artwork.queued_at)}
                             </span>
                           </div>
-                          {(tv.queued_artwork.source_name || tv.queued_artwork.asset_summary) && (
+                          {(tv.queued_artwork.source_name ||
+                            tv.queued_artwork.asset_summary ||
+                            tv.queued_artwork.asset_ids.length > 0) && (
                             <p className="truncate font-medium text-[var(--md-sys-color-on-surface)]">
-                              {tv.queued_artwork.source_name
-                                ? `${tv.queued_artwork.source_name} — `
-                                : ""}
-                              {tv.queued_artwork.asset_summary || tv.queued_artwork.layout_mode}
+                              <ImmichAssetLinks
+                                immichUrl={settings?.immich_url}
+                                prefix={
+                                  tv.queued_artwork.source_name
+                                    ? `${tv.queued_artwork.source_name} — `
+                                    : null
+                                }
+                                assetIds={tv.queued_artwork.asset_ids}
+                                assetSummary={tv.queued_artwork.asset_summary}
+                                fallbackText={tv.queued_artwork.layout_mode}
+                              />
                             </p>
                           )}
                           <p className="leading-relaxed text-[var(--md-sys-color-on-surface-variant)]">
@@ -642,7 +692,9 @@ export function DashboardPage({
                         <option value="">All Enabled (Weighted)</option>
                         {sourcesByTv[tv.id].map((s) => (
                           <option key={s.id} value={s.id}>
-                            {s.name}
+                            {s.immich_connection_name
+                              ? `${s.name} (${s.immich_connection_name})`
+                              : s.name}
                           </option>
                         ))}
                       </select>
@@ -682,6 +734,8 @@ export function DashboardPage({
                               current.asset_ids,
                               current.asset_summary,
                               current.preview_url,
+                              current.presentation,
+                              current.immich_connection_id,
                             )
                           }
                           title={
@@ -859,7 +913,17 @@ export function DashboardPage({
             <FrameMockup
               imageUrl={previewResult.preview_data_url}
               layoutMode={previewResult.layout_mode}
-              caption={`${previewResult.source_name} — ${previewResult.asset_summary}`}
+              matteMode={previewTv?.landscape_matte_mode}
+              samsungMatteId={previewTv?.samsung_matte_id}
+              caption={
+                <ImmichAssetLinks
+                  immichUrl={settings?.immich_url}
+                  prefix={`${previewResult.source_name} — `}
+                  assetIds={previewResult.asset_ids}
+                  assetSummary={previewResult.asset_summary}
+                />
+              }
+              captionTitle={`${previewResult.source_name} — ${previewResult.asset_summary}`}
             />
             <div className="md-card-filled flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-xs text-[var(--md-sys-color-on-surface-variant)]">
               <span>
@@ -882,6 +946,8 @@ export function DashboardPage({
                             previewResult.asset_ids,
                             previewResult.asset_summary,
                             null,
+                            previewResult.presentation,
+                            previewResult.immich_connection_id,
                           )
                         }
                         className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50 ${
@@ -916,6 +982,7 @@ export function DashboardPage({
                       setPreviewResult(null);
                       setPreviewTv(null);
                       await handleQueueNext(target, {
+                        immich_connection_id: chosen.immich_connection_id,
                         asset_ids: chosen.asset_ids,
                         layout_mode: chosen.layout_mode,
                         source_id: chosen.source_id,
@@ -987,6 +1054,7 @@ export function DashboardPage({
                       setHistoryTv(null);
                       setLedgerStatus(null);
                       await handleQueueNext(targetTv, {
+                        immich_connection_id: chosen.immich_connection_id,
                         asset_ids: chosen.asset_ids,
                         layout_mode: chosen.layout_mode,
                         source_id: chosen.source_id,
@@ -1084,12 +1152,20 @@ export function DashboardPage({
                           )}
                           {item.source_name && (
                             <span className="truncate text-[11px] font-medium text-[var(--md-sys-color-on-surface-variant)]">
-                              · {item.source_name}
+                              ·{" "}
+                              {item.immich_connection_name
+                                ? `${item.immich_connection_name} · `
+                                : ""}
+                              {item.source_name}
                             </span>
                           )}
                         </div>
                         <p className="line-clamp-2 text-xs text-[var(--md-sys-color-on-surface)]">
-                          {item.asset_summary || item.asset_ids.join(", ")}
+                          <ImmichAssetLinks
+                            immichUrl={settings?.immich_url}
+                            assetIds={item.asset_ids}
+                            assetSummary={item.asset_summary}
+                          />
                         </p>
                         <p className="text-[11px] text-[var(--md-sys-color-on-surface-variant)]">
                           {formatRelativeTime(item.uploaded_at)}
@@ -1107,6 +1183,8 @@ export function DashboardPage({
                                 item.asset_ids,
                                 item.asset_summary,
                                 item.preview_url,
+                                item.presentation,
+                                item.immich_connection_id,
                               )
                             }
                             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50 ${
@@ -1166,7 +1244,20 @@ export function DashboardPage({
             <FrameMockup
               imageUrl={inspectedLedgerItem.preview_url}
               layoutMode={inspectedLedgerItem.layout_mode}
-              caption={`${
+              caption={
+                <ImmichAssetLinks
+                  immichUrl={settings?.immich_url}
+                  prefix={
+                    inspectedLedgerItem.source_name
+                      ? `${inspectedLedgerItem.source_name} — `
+                      : null
+                  }
+                  assetIds={inspectedLedgerItem.asset_ids}
+                  assetSummary={inspectedLedgerItem.asset_summary}
+                  fallbackText={inspectedLedgerItem.content_id}
+                />
+              }
+              captionTitle={`${
                 inspectedLedgerItem.source_name ? `${inspectedLedgerItem.source_name} — ` : ""
               }${inspectedLedgerItem.asset_summary || inspectedLedgerItem.content_id}`}
             />
@@ -1192,6 +1283,8 @@ export function DashboardPage({
                             inspectedLedgerItem.asset_ids,
                             inspectedLedgerItem.asset_summary,
                             inspectedLedgerItem.preview_url,
+                            inspectedLedgerItem.presentation,
+                            inspectedLedgerItem.immich_connection_id,
                           )
                         }
                         className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50 ${
@@ -1218,6 +1311,7 @@ export function DashboardPage({
                         setInspectedLedgerItem(null);
                         setHistoryTv(null);
                         await handleQueueNext(targetTv, {
+                          immich_connection_id: chosen.immich_connection_id,
                           asset_ids: chosen.asset_ids,
                           layout_mode: chosen.layout_mode,
                           source_id: chosen.source_id,

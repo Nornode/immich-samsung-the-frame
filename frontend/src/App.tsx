@@ -1,27 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
-import { Frame, Home, ImagePlus, LayoutGrid, Moon, Settings, Sun, Tv } from "lucide-react";
+import { Frame, History, ImagePlus, LayoutGrid, Moon, Settings, Sun } from "lucide-react";
 
 import { api } from "./api/client";
 import { DashboardPage } from "./pages/DashboardPage";
-import { HomeAssistantPage } from "./pages/HomeAssistantPage";
-import { SettingsPage } from "./pages/SettingsPage";
+import { HistoryPage } from "./pages/HistoryPage";
+import { SettingsHubPage, type SettingsSection } from "./pages/SettingsHubPage";
 import { SourcesPage } from "./pages/SourcesPage";
-import { TVsPage } from "./pages/TVsPage";
-import type { FrameTV, SettingsRead } from "./types";
+import type { FrameTV, ImmichConnection, SettingsRead } from "./types";
 
-type TabId = "dashboard" | "tvs" | "sources" | "home-assistant" | "settings";
+type TabId = "dashboard" | "studio" | "history" | "settings";
 
 const NAV_ITEMS: { id: TabId; label: string; mobileLabel: string; icon: typeof LayoutGrid }[] = [
   { id: "dashboard", label: "Gallery", mobileLabel: "Gallery", icon: LayoutGrid },
-  { id: "tvs", label: "Frame TVs", mobileLabel: "TVs", icon: Tv },
-  { id: "sources", label: "Curation", mobileLabel: "Curation", icon: ImagePlus },
-  { id: "home-assistant", label: "Home Assistant", mobileLabel: "HA", icon: Home },
-  { id: "settings", label: "Immich Setup", mobileLabel: "Setup", icon: Settings },
+  { id: "studio", label: "Studio", mobileLabel: "Studio", icon: ImagePlus },
+  { id: "history", label: "History", mobileLabel: "History", icon: History },
+  { id: "settings", label: "Settings", mobileLabel: "Settings", icon: Settings },
 ];
 
 export function App() {
   const [tab, setTab] = useState<TabId>("dashboard");
+  const [studioTvId, setStudioTvId] = useState<string | null>(null);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("tvs");
   const [settings, setSettings] = useState<SettingsRead | null>(null);
+  const [connections, setConnections] = useState<ImmichConnection[]>([]);
   const [tvs, setTvs] = useState<FrameTV[]>([]);
   const [loading, setLoading] = useState(true);
   const [darkMode, setDarkMode] = useState<boolean>(() =>
@@ -43,9 +44,14 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [s, list] = await Promise.all([api.getSettings(), api.listTVs()]);
+      const [s, list, conns] = await Promise.all([
+        api.getSettings(),
+        api.listTVs(),
+        api.listImmichConnections().catch(() => [] as ImmichConnection[]),
+      ]);
       setSettings(s);
       setTvs(list);
+      setConnections(conns);
     } finally {
       setLoading(false);
     }
@@ -59,7 +65,14 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [refreshAll]);
 
-  const immichConnected = Boolean(settings?.immich_url && settings?.has_api_key);
+  const immichConnected =
+    connections.length > 0 || Boolean(settings?.immich_url && settings?.has_api_key);
+  const immichSubtitle =
+    connections.length > 1
+      ? `${connections.length} Immich accounts`
+      : immichConnected
+        ? "Immich linked"
+        : "Immich not linked";
 
   return (
     <div className="min-h-dvh w-full bg-[var(--md-sys-color-background)] text-[var(--md-sys-color-on-surface)]">
@@ -78,7 +91,7 @@ export function App() {
                 Frame the Immich
               </h1>
               <p className="truncate text-xs text-[var(--md-sys-color-on-surface-variant)]">
-                {immichConnected ? "Immich linked" : "Immich not linked"} · {tvs.length} TV
+                {immichSubtitle} · {tvs.length} TV
                 {tvs.length === 1 ? "" : "s"}
               </p>
             </div>
@@ -135,20 +148,43 @@ export function App() {
             {tab === "dashboard" && (
               <DashboardPage
                 settings={settings}
+                connections={connections}
                 tvs={tvs}
                 onRefresh={refreshAll}
-                onNavigate={setTab}
+                onNavigate={(nextTab, section) => {
+                  if (section) setSettingsSection(section);
+                  setTab(nextTab);
+                }}
               />
             )}
-            {tab === "tvs" && (
-              <TVsPage settings={settings} tvs={tvs} onRefresh={refreshAll} />
+            {tab === "studio" && (
+              <SourcesPage
+                tvs={tvs}
+                connections={connections}
+                immichUrl={settings?.immich_url}
+                onRefreshTVs={refreshAll}
+                initialTvId={studioTvId}
+              />
             )}
-            {tab === "sources" && (
-              <SourcesPage tvs={tvs} onRefreshTVs={refreshAll} />
+            {tab === "history" && (
+              <HistoryPage
+                tvs={tvs}
+                immichUrl={settings?.immich_url}
+                onRefreshTVs={refreshAll}
+              />
             )}
-            {tab === "home-assistant" && <HomeAssistantPage />}
             {tab === "settings" && (
-              <SettingsPage settings={settings} onRefresh={refreshAll} />
+              <SettingsHubPage
+                settings={settings}
+                connections={connections}
+                tvs={tvs}
+                onRefresh={refreshAll}
+                initialSection={settingsSection}
+                onOpenStudio={(tvId) => {
+                  setStudioTvId(tvId);
+                  setTab("studio");
+                }}
+              />
             )}
           </>
         )}
@@ -164,7 +200,7 @@ export function App() {
           paddingRight: "env(safe-area-inset-right, 0px)",
         }}
       >
-        <div className="grid grid-cols-5 px-1 pt-1.5">
+        <div className="grid grid-cols-4 px-1 pt-1.5">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
